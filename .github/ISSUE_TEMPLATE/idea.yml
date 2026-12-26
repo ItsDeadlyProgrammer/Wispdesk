@@ -1,0 +1,13 @@
+name: Idea or scene
+description: A feature, an improvement, or a scene you would like to see
+labels: [enhancement]
+body:
+  - type: textarea
+    attributes:
+      label: What would you like, and when would you use it?
+    validations: {required: true}
+  - type: checkboxes
+    attributes:
+      label: Would you like to build it?
+      options:
+        - label: Yes, or I'd like to try

@@ -1,12 +1,17 @@
 #include "app.h"
+#include "look.h"
 #include "resource.h"
 #include "ui.h"
 #include <windowsx.h>
 #include <commctrl.h>
+#include <uxtheme.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <algorithm>
+#include <map>
 #include <cwchar>
+
+using Gdiplus::Color;
 
 namespace {
 enum Id { kList = 100, kSummary, kEnd };
@@ -39,6 +44,8 @@ private:
     HINSTANCE instance_ = nullptr;
     HWND window_ = nullptr;
     HFONT font_ = nullptr;
+    COLORREF back_ = 0;
+    HBRUSH brush_ = nullptr;
     int dpi_ = 96, column_ = 3;
     bool descending_ = true;
     std::vector<Process> processes_;
@@ -59,7 +66,23 @@ void TaskWindow::create() {
         return h;
     };
     add(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, kSummary);
-    HWND list = add(WC_LISTVIEWW, L"Processes", LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP | WS_BORDER, kList);
+    HWND list = add(WC_LISTVIEWW, L"Processes", LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP, kList);
+    SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
+    SetWindowTheme(ListView_GetHeader(list), L"DarkMode_ItemsView", nullptr);
+    SetWindowTheme(window_, L"DarkMode_Explorer", nullptr);
+    // The column titles report to the list, not to this window, so their colour is set from there.
+    SetWindowSubclass(list, [](HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) -> LRESULT {
+        if (m == WM_NOTIFY && ((NMHDR*)l)->code == NM_CUSTOMDRAW) {
+            auto* draw = (NMCUSTOMDRAW*)l;
+            if (draw->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            SetTextColor(draw->hdc, RGB(170, 172, 182));
+            return CDRF_DODEFAULT;
+        }
+        return DefSubclassProc(h, m, w, l);
+    }, 1, 0);
+    ListView_SetBkColor(list, back_);
+    ListView_SetTextBkColor(list, back_);
+    ListView_SetTextColor(list, RGB(240, 240, 244));
     ListView_SetExtendedListViewStyle(list, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT);
     const struct { const wchar_t* text; int width; int format; } columns[] = {
         {L"Name", 260, LVCFMT_LEFT}, {L"PID", 70, LVCFMT_RIGHT}, {L"CPU", 70, LVCFMT_RIGHT}, {L"Memory", 100, LVCFMT_RIGHT}};
@@ -71,7 +94,7 @@ void TaskWindow::create() {
         column.pszText = (PWSTR)columns[i].text;
         ListView_InsertColumn(list, i, &column);
     }
-    add(L"BUTTON", L"End task", BS_PUSHBUTTON | WS_TABSTOP, kEnd);
+    SetWindowTheme(add(L"BUTTON", L"End task", BS_PUSHBUTTON | WS_TABSTOP, kEnd), L"DarkMode_Explorer", nullptr);
     layout();
     refresh();
     SetTimer(window_, 1, 1500, nullptr);
@@ -176,7 +199,8 @@ LRESULT TaskWindow::handle(UINT message, WPARAM w, LPARAM l) {
     case WM_SIZE: layout(); return 0;
     case WM_TIMER: refresh(); return 0;
     case WM_GETMINMAXINFO: ((MINMAXINFO*)l)->ptMinTrackSize = {px(460), px(320)}; return 0;
-    case WM_CTLCOLORSTATIC: SetBkMode((HDC)w, TRANSPARENT); return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: SetBkMode((HDC)w, TRANSPARENT); SetTextColor((HDC)w, RGB(200, 202, 210)); return (LRESULT)brush_;
     case WM_COMMAND: if (LOWORD(w) == kEnd) endSelected(); return 0;
     case WM_NOTIFY: {
         auto* header = (NMHDR*)l;
@@ -228,13 +252,18 @@ int TaskWindow::run(HINSTANCE instance) {
     c.lpfnWndProc = proc;
     c.hInstance = instance;
     c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    c.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    const Color panel = currentTheme().panel;
+    back_ = RGB(panel.GetR(), panel.GetG(), panel.GetB());
+    brush_ = CreateSolidBrush(back_);
+    c.hbrBackground = brush_;
     c.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP));
     c.lpszClassName = name;
     RegisterClassExW(&c);
     const int dpi = GetDpiForSystem();
-    CreateWindowExW(0, name, L"Wispdesk Task Manager", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(600, dpi, 96), MulDiv(640, dpi, 96),
+    CreateWindowExW(0, name, L"Activity Monitor", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(600, dpi, 96), MulDiv(640, dpi, 96),
                     nullptr, nullptr, instance, this);
+    darkTitleBar(window_);
+    ShowWindow(window_, SW_SHOW);
     MSG message;
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if (IsDialogMessageW(window_, &message)) continue;

@@ -6,33 +6,44 @@
 
 inline constexpr wchar_t kAppName[] = L"Wispdesk";
 
-enum class Fit { Fill, Contain, Stretch };
-enum class BatteryMode { Normal, Reduce, Pause };
-
 struct Config {
-    std::wstring wallpaper = L"shader:aurora";
-    std::map<std::wstring, std::wstring> perMonitor;
+    std::wstring picture;
+    std::wstring genre;
     std::vector<std::wstring> library;
-    int fps = 30;
-    int renderScale = 75;
-    int speed = 100;
-    int volume = 0;
+    std::vector<std::wstring> dock;
     int shuffleMinutes = 0;
-    Fit fit = Fit::Fill;
-    BatteryMode battery = BatteryMode::Reduce;
-    bool pauseWhenCovered = true;
+    bool menuBar = true;
+    bool showDock = true;
+    bool dockAutoHide = true;
+    bool hideTaskbar = true;
+    bool ownKeys = true;
     bool clock = true;
-    bool stats = true;
-    bool taskbarStats = false;
+    bool followTime = true;
+    int clockStyle = -1;
+    bool snapKeys = true;
 
     void load();
+    // Puts the apps pinned to the Windows taskbar in the dock, in the same order, ahead of anything else there.
+    void adoptTaskbarPins();
     void save() const;
-    const std::wstring& forMonitor(const std::wstring& device) const;
+    // Writes only the current picture, which is far quicker than writing everything.
+    static void savePicture(const std::wstring& picture);
+    static void saveDock(const std::vector<std::wstring>& items);
 };
 
 std::wstring dataDirectory();
+std::vector<std::wstring> taskbarPins();
+// How the dock refers to a dropped file or an app from the launcher, so that its open windows are recognised.
+std::wstring dockItem(const std::wstring& source);
+bool sameItem(const std::wstring& a, const std::wstring& b);
 bool startsWithWindows();
 void setStartsWithWindows(bool enabled);
+
+// Hides the Windows taskbar, or puts it back exactly as it was. Safe to call repeatedly.
+void setTaskbarHidden(bool hidden);
+// Slides the hidden taskbar into view, for its notification icons.
+void peekTaskbar();
+inline bool taskbarPeeking = false;
 
 struct Stats {
     int cpu = 0;
@@ -41,9 +52,10 @@ struct Stats {
     double memoryTotalGb = 0;
     double downBytesPerSecond = 0;
     double upBytesPerSecond = 0;
-    double diskFreeGb = 0;
     int battery = -1;
     bool charging = false;
+    bool wired = false;
+    DWORD route = 0;  // the connection in use
 };
 
 class StatsSampler {
@@ -52,34 +64,24 @@ public:
 
 private:
     Stats current_;
-    ULONGLONG idle_ = 0, total_ = 0, received_ = 0, sent_ = 0, tick_ = 0;
-};
-
-// Premultiplied BGRA pixels, placed relative to the monitor's top left corner.
-struct Overlay {
-    std::vector<DWORD> pixels;
-    SIZE size{};
-    POINT position{};
+    ULONGLONG idle_ = 0, total_ = 0, received_ = 0, sent_ = 0, tick_ = 0, routeAt_ = 0;
+    double down_ = 0, up_ = 0;
+    DWORD route_ = 0;
 };
 
 std::wstring formatRate(double bytesPerSecond);
 
-// The Explorer window that wallpapers are parented to, and the window they must sit behind, if any.
-struct DesktopHost {
-    HWND parent = nullptr;
-    HWND icons = nullptr;
+struct Screen {
+    RECT area{}, work{};
+    float scale = 1;
+    bool covered = false;     // a maximised window hides the desktop
+    bool fullScreen = false;  // the window in front fills all of it, such as a game or video
+    bool samePlace(const Screen& other) const { return EqualRect(&area, &other.area) && scale == other.scale; }
 };
+// Every monitor, the main one first.
+std::vector<Screen> screens();
+// Fills in what the windows do on each of them.
+void readCoverage(std::vector<Screen>& screens);
 
-DesktopHost findDesktopHost();
-void attachToDesktop(HWND window, const DesktopHost& host, const RECT& screenRect);
-void restoreStaticWallpaper();
-
-struct MonitorInfo {
-    std::wstring device;
-    RECT rect;
-    RECT work;
-    UINT dpi;
-};
-
-std::vector<MonitorInfo> listMonitors();
-std::vector<bool> coveredMonitors(const std::vector<MonitorInfo>& monitors);
+enum class Snap { Left, Right, Top, Bottom, Fill, Center };
+void snapWindow(HWND window, Snap where);

@@ -1,24 +1,22 @@
-#include "engine.h"
+#include "app.h"
+#include "audio.h"
+#include "clock.h"
+#include "dock.h"
+#include "icons.h"
+#include "menubar.h"
+#include "pictures.h"
+#include "radio.h"
 #include "resource.h"
-#include "shaders.h"
 #include "ui.h"
-#include "widgets.h"
 #include <shellapi.h>
+#include <shlwapi.h>
+#include <dwmapi.h>
 #include <wtsapi32.h>
-#include <algorithm>
-#include <random>
 
 namespace {
-constexpr UINT kTrayMessage = WM_APP + 1;
-constexpr UINT_PTR kSlowTimer = 1;
-enum Command { kNext = 1, kPause, kSettings, kTasks, kExit };
-
-double seconds() {
-    static const double frequency = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return (double)f.QuadPart; }();
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return now.QuadPart / frequency;
-}
+constexpr UINT kTrayMessage = WM_APP + 1, kKeyMessage = WM_APP + 4;
+constexpr UINT_PTR kSecond = 1, kPointer = 2, kSoon = 3, kScreens = 4, kWake = 5;
+enum Command { kNext = 1, kSettings, kTasks, kApps, kExit, kSnapFirst = 100 };
 
 class App {
 public:
@@ -28,27 +26,42 @@ public:
 private:
     static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handle(UINT, WPARAM, LPARAM);
-    void rebuild();
-    void reload();
-    void slowTick();
-    void updatePaused();
-    void nextWallpaper(bool random);
+    void apply();
+    void tick();
     void addTrayIcon();
     void showMenu();
     void command(int id);
+    void registerKeys();
+    void guardTaskbar();
+    void repaintScene();
+    void specialKey(DWORD key);
+    static LRESULT CALLBACK keyboard(int code, WPARAM w, LPARAM l);
 
     HINSTANCE instance_;
     HWND window_ = nullptr;
     UINT taskbarCreated_ = 0;
     Config config_;
-    Gpu gpu_;
-    DesktopHost host_;
-    std::vector<std::unique_ptr<Surface>> surfaces_;
-    std::unique_ptr<Panel> panel_;
     StatsSampler sampler_;
-    bool userPaused_ = false, locked_ = false, displayOff_ = false, onBattery_ = false, allCovered_ = false, restart_ = false;
-    ULONGLONG lastShuffle_ = GetTickCount64();
-    std::mt19937 random_{std::random_device{}()};
+    struct Desk {
+        std::unique_ptr<MenuBar> bar;
+        std::unique_ptr<DeskClock> clock;
+    };
+    std::vector<Screen> screens_;
+    std::vector<Desk> desks_;  // one for each of them
+    std::unique_ptr<Dock> dock_;
+    void rebuild();
+    void wake();
+    HHOOK hook_ = nullptr;
+    HWINEVENTHOOK shown_ = nullptr, switched_ = nullptr, minimised_ = nullptr;
+    static inline bool hiding_ = false;
+    void watchWindows();
+    bool guarded_ = false;
+    int paintedAt_ = -1;
+    ULONGLONG peekedAt_ = 0;
+    static inline HWND target_ = nullptr;
+    static inline bool ownVolume_ = false;
+    ULONGLONG lastShuffle_ = GetTickCount64(), startedAt_ = lastShuffle_, tickedAt_ = 0;
+    bool trimmed_ = false;
 };
 
 LRESULT CALLBACK App::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
@@ -58,78 +71,193 @@ LRESULT CALLBACK App::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
     return app ? app->handle(message, w, l) : DefWindowProcW(window, message, w, l);
 }
 
-void App::rebuild() {
-    surfaces_.clear();
-    panel_.reset();
-    if (gpu_.lost() && !gpu_.create()) return;
-    host_ = findDesktopHost();
-    for (const auto& monitor : listMonitors()) {
-        auto surface = std::make_unique<Surface>(gpu_, monitor, host_, instance_);
-        if (!surface->play(config_.forMonitor(monitor.device), config_)) surface->play(kFallback, config_);
-        surfaces_.push_back(std::move(surface));
+void App::apply() {
+    config_.load();
+    currentLook(true);
+    const bool hide = config_.hideTaskbar && config_.showDock;
+    if (hide) guardTaskbar();
+    setTaskbarHidden(hide);
+    hiding_ = hide;
+    watchWindows();
+    if (screens_.empty()) screens_ = screens();
+    desks_.resize(screens_.size());
+    for (size_t i = 0; i < desks_.size(); i++) {
+        auto& desk = desks_[i];
+        if (!config_.menuBar) desk.bar.reset();
+        else if (!desk.bar) desk.bar = std::make_unique<MenuBar>(instance_, screens_[i]);
+        if (!config_.clock) desk.clock.reset();
+        else if (!desk.clock) desk.clock = std::make_unique<DeskClock>(instance_, screens_[i].area);
     }
-    updatePaused();
-    slowTick();
+    if (!config_.showDock) dock_.reset();
+    else if (!dock_) dock_ = std::make_unique<Dock>(instance_, config_, screens_);
+    registerKeys();
+    tick();
+    for (auto& desk : desks_) {
+        if (desk.bar) desk.bar->redraw();
+        if (desk.clock) desk.clock->refresh(config_.clockStyle, true);
+    }
+    if (dock_) dock_->redraw();
 }
 
-void App::reload() {
-    config_.load();
-    // Graphics drivers keep tens of MB of video code loaded for the life of the process, so start a fresh one.
-    if (gpu_.videoManager && std::ranges::none_of(surfaces_, [this](auto& s) { return kindOf(config_.forMonitor(s->monitor().device)) == SourceKind::Video; })) {
-        restart_ = true;
-        DestroyWindow(window_);
+// Starts over after a monitor was added, removed or changed, or Explorer restarted.
+void App::rebuild() {
+    screens_ = screens();
+    desks_.clear();
+    dock_.reset();
+    apply();
+}
+
+// After sleep or unlocking, Windows may have dropped the keyboard hook and brought its taskbar back.
+void App::wake() {
+    if (hook_) UnhookWindowsHookEx(hook_);
+    hook_ = nullptr;
+    MenuBar::forgetConnections();
+    const auto now = screens();
+    if (std::ranges::equal(now, screens_, [](auto& a, auto& b) { return a.samePlace(b); })) apply();
+    else rebuild();
+}
+
+// Windows reports these events as they happen, which is both quicker and cheaper than looking for them.
+void App::watchWindows() {
+    if (shown_) UnhookWinEvent(shown_);
+    shown_ = nullptr;
+    target_ = window_;
+    DWORD process = 0;
+    const DWORD thread = GetWindowThreadProcessId(FindWindowW(L"Shell_TrayWnd", nullptr), &process);
+    // Explorer brings its hidden taskbar back when the pointer touches the edge of the screen. Send it straight away again.
+    if (hiding_ && thread) shown_ = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, [](HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG, DWORD, DWORD) {
+        wchar_t name[32] = L"";
+        if (object != OBJID_WINDOW || !hiding_ || taskbarPeeking) return;
+        GetClassNameW(window, name, 32);
+        if (!wcscmp(name, L"Shell_TrayWnd") || !wcscmp(name, L"Shell_SecondaryTrayWnd")) ShowWindow(window, SW_HIDE);
+    }, process, thread, WINEVENT_OUTOFCONTEXT);
+    const WINEVENTPROC changed = [](HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) { PostMessageW(target_, kWindowsMessage, 0, 0); };
+    if (!switched_) switched_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, changed, 0, 0, WINEVENT_OUTOFCONTEXT);
+    if (!minimised_) minimised_ = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, changed, 0, 0, WINEVENT_OUTOFCONTEXT);
+}
+
+// A tiny helper process that only waits for this one to end, so the Windows taskbar returns even after a crash.
+void App::guardTaskbar() {
+    if (guarded_) return;
+    guarded_ = true;
+    launchSelf(L"--guard " + std::to_wstring(GetCurrentProcessId()));
+}
+
+// Scenes follow the sun: repaint now and then, but never while nobody can see it.
+void App::repaintScene() {
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    const int slot = (now.wHour * 60 + now.wMinute) / 10;
+    if (paintedAt_ < 0) paintedAt_ = slot;
+    if (slot == paintedAt_ || std::ranges::all_of(screens_, &Screen::covered) || !config_.followTime || !config_.picture.starts_with(L"scene:")) return;
+    paintedAt_ = slot;
+    launchSelf(L"--use " + config_.picture);
+}
+
+LRESULT CALLBACK App::keyboard(int code, WPARAM w, LPARAM l) {
+    // Only the Windows key on its own and the volume keys are looked at. Nothing is recorded or stored.
+    static bool held = false, alone = false;
+    static DWORD lastDown = 0;
+    const auto& k = *(KBDLLHOOKSTRUCT*)l;
+    if (code == HC_ACTION && k.vkCode != 0xE8) {
+        const bool down = w == WM_KEYDOWN || w == WM_SYSKEYDOWN;
+        if (k.vkCode == VK_LWIN || k.vkCode == VK_RWIN) {
+            // Locking the PC hides the key's release, so a press after a pause always counts as a new one.
+            const bool fresh = !held || k.time - lastDown > 1500;
+            if (down) lastDown = k.time;
+            if (down && fresh) {
+                held = alone = true;
+                // Any other key in the same press stops Windows from opening the Start menu; this unused code does nothing else.
+                PostMessageW(target_, kKeyMessage, 0xE8, 0);
+            } else if (!down) {
+                if (alone) PostMessageW(target_, kKeyMessage, VK_LWIN, 0);
+                held = alone = false;
+            }
+        } else {
+            if (down) alone = false;
+            if (ownVolume_ && (k.vkCode == VK_VOLUME_UP || k.vkCode == VK_VOLUME_DOWN || k.vkCode == VK_VOLUME_MUTE)) {
+                if (down) PostMessageW(target_, kKeyMessage, k.vkCode, 0);
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
+
+void App::specialKey(DWORD key) {
+    if (key == 0xE8) {
+        INPUT keys[2]{};
+        for (auto& i : keys) { i.type = INPUT_KEYBOARD; i.ki.wVk = 0xE8; }
+        keys[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, keys, sizeof(INPUT));
         return;
     }
-    for (auto& surface : surfaces_) {
-        const auto& source = config_.forMonitor(surface->monitor().device);
-        if (surface->source() == source) surface->applySettings(config_);
-        else if (!surface->play(source, config_)) surface->play(kFallback, config_);
+    if (key == VK_LWIN) return launchSelf(L"--apps");
+    Volume volume = readVolume();
+    if (volume.level < 0) return;
+    if (key == VK_VOLUME_MUTE) toggleMute();
+    else writeVolume(std::clamp(volume.level + (key == VK_VOLUME_UP ? 2 : -2), 0, 100));
+    volume = readVolume();
+    if (!desks_.empty() && desks_[0].bar) desks_[0].bar->showLevel(volume.muted || !volume.level ? 0xE74F : 0xE767, volume.muted ? 0 : volume.level);
+}
+
+void App::tick() {
+    tickedAt_ = GetTickCount64();
+    // What was only needed for starting up goes back to Windows.
+    if (!trimmed_ && tickedAt_ - startedAt_ > 8000) trimmed_ = SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+    const auto now = screens();
+    if (!std::ranges::equal(now, screens_, [](auto& a, auto& b) { return a.samePlace(b); })) SetTimer(window_, kScreens, 700, nullptr);
+    else for (size_t i = 0; i < now.size(); i++) screens_[i].work = now[i].work;
+    readCoverage(screens_);
+    const Stats& stats = sampler_.sample();
+    for (size_t i = 0; i < desks_.size(); i++) {
+        auto& [bar, clock] = desks_[i];
+        // Nothing to update behind a full-screen game or video
+        if (bar) bar->setFullScreen(screens_[i].fullScreen);
+        if (bar && !screens_[i].fullScreen) bar->refresh(stats);
+        if (clock) clock->refresh(config_.clockStyle);
     }
-    updatePaused();
-    slowTick();
+    if (dock_) {
+        if (std::ranges::any_of(screens_, [](auto& s) { return !s.fullScreen; })) dock_->refresh();
+        dock_->trackPointer(screens_);
+    }
+    repaintScene();
+    // A peek at the notification icons lasts for as long as they are in use.
+    if (HWND bar = FindWindowW(L"Shell_TrayWnd", nullptr); hiding_ && IsWindowVisible(bar)) {
+        RECT area;
+        POINT pointer;
+        GetCursorPos(&pointer);
+        GetWindowRect(bar, &area);
+        wchar_t front[64] = L"";
+        GetClassNameW(GetForegroundWindow(), front, 64);
+        const bool inUse = PtInRect(&area, pointer) || !wcscmp(front, L"Shell_TrayWnd") || !wcscmp(front, L"TopLevelWindowForOverflowXamlIsland") || !wcscmp(front, L"XamlExplorerHostIslandWindow") || !wcscmp(front, L"NotifyIconOverflowWindow");
+        if (!peekedAt_ || inUse) peekedAt_ = GetTickCount64();
+        if (!taskbarPeeking || GetTickCount64() - peekedAt_ > 1500) {
+            setTaskbarHidden(true);
+            peekedAt_ = 0;
+        }
+    } else peekedAt_ = 0;
+    if (config_.shuffleMinutes && GetTickCount64() - lastShuffle_ >= config_.shuffleMinutes * 60000ull) {
+        lastShuffle_ = GetTickCount64();
+        launchSelf(L"--next");
+    }
 }
 
-void App::updatePaused() {
-    std::vector<MonitorInfo> monitors;
-    for (auto& surface : surfaces_) monitors.push_back(surface->monitor());
-    auto covered = config_.pauseWhenCovered ? coveredMonitors(monitors) : std::vector<bool>(monitors.size());
-    const bool everything = userPaused_ || locked_ || displayOff_ || (onBattery_ && config_.battery == BatteryMode::Pause);
-    for (size_t i = 0; i < surfaces_.size(); i++) surfaces_[i]->setPaused(everything || covered[i]);
-    allCovered_ = std::ranges::all_of(covered, [](bool c) { return c; });
-}
-
-void App::slowTick() {
-    SYSTEM_POWER_STATUS power;
-    onBattery_ = GetSystemPowerStatus(&power) && power.ACLineStatus == 0;
-    updatePaused();
-    if (locked_ || displayOff_) return;
-
-    static const Stats none;
-    const Stats& stats = config_.stats || config_.taskbarStats ? sampler_.sample() : none;
-    const bool wantsDesktop = config_.clock || config_.stats;
-    if (!wantsDesktop && !config_.taskbarStats) panel_.reset();
-    else if (!panel_) panel_ = std::make_unique<Panel>(instance_);
-
-    Surface* primary = nullptr;
-    for (auto& surface : surfaces_) if (!primary || (!surface->monitor().rect.left && !surface->monitor().rect.top)) primary = surface.get();
-    if (primary && !wantsDesktop) primary->setOverlay(nullptr);
-    if (Overlay overlay; primary && wantsDesktop && !allCovered_ && panel_->desktop(primary->monitor(), config_, stats, overlay)) primary->setOverlay(&overlay);
-    if (panel_ && config_.taskbarStats) panel_->showTaskbar(stats);
-    else if (panel_) panel_->hideTaskbar();
-    if (config_.shuffleMinutes && !userPaused_ && GetTickCount64() - lastShuffle_ >= config_.shuffleMinutes * 60000ull) nextWallpaper(true);
-}
-
-void App::nextWallpaper(bool random) {
-    lastShuffle_ = GetTickCount64();
-    std::vector<std::wstring> all;
-    for (const auto& s : kShaders) all.push_back(std::wstring(L"shader:") + s.id);
-    for (const auto& path : config_.library) if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) all.push_back(path);
-    size_t index = std::ranges::find(all, config_.wallpaper) - all.begin();
-    index = random ? index + 1 + random_() % (all.size() - 1) : index + 1;
-    config_.wallpaper = all[index % all.size()];
-    config_.perMonitor.clear();
-    config_.save();
-    reload();
+void App::registerKeys() {
+    target_ = window_;
+    ownVolume_ = config_.menuBar;
+    if (config_.ownKeys && !hook_) hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard, instance_, 0);
+    if (!config_.ownKeys && hook_) {
+        UnhookWindowsHookEx(hook_);
+        hook_ = nullptr;
+    }
+    const struct { int id; UINT key; } keys[] = {
+        {kNext, 'N'}, {kApps, VK_SPACE}, {kSnapFirst + (int)Snap::Left, VK_LEFT}, {kSnapFirst + (int)Snap::Right, VK_RIGHT}, {kSnapFirst + (int)Snap::Top, VK_UP},
+        {kSnapFirst + (int)Snap::Bottom, VK_DOWN}, {kSnapFirst + (int)Snap::Fill, VK_RETURN}, {kSnapFirst + (int)Snap::Center, 'C'}};
+    for (auto& k : keys) {
+        UnregisterHotKey(window_, k.id);
+        if (k.id < kSnapFirst || config_.snapKeys) RegisterHotKey(window_, k.id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, k.key);
+    }
 }
 
 void App::addTrayIcon() {
@@ -146,13 +274,12 @@ void App::addTrayIcon() {
 
 void App::showMenu() {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, kNext, L"Next wallpaper\tCtrl+Alt+Right");
-    AppendMenuW(menu, MF_STRING | (userPaused_ ? MF_CHECKED : 0), kPause, L"Pause\tCtrl+Alt+P");
+    AppendMenuW(menu, MF_STRING, kNext, L"Next picture\tCtrl+Alt+N");
+    AppendMenuW(menu, MF_STRING, kApps, L"Apps\tCtrl+Alt+Space");
+    AppendMenuW(menu, MF_STRING, kSettings, L"Settings...");
+    AppendMenuW(menu, MF_STRING, kTasks, L"Activity monitor...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kSettings, L"Wallpapers and settings...");
-    AppendMenuW(menu, MF_STRING, kTasks, L"Task manager...");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kExit, L"Exit");
+    AppendMenuW(menu, MF_STRING, kExit, L"Quit Wispdesk");
     SetMenuDefaultItem(menu, kSettings, FALSE);
     POINT at;
     GetCursorPos(&at);
@@ -162,41 +289,78 @@ void App::showMenu() {
 }
 
 void App::command(int id) {
-    if (id == kNext) nextWallpaper(false);
-    if (id == kPause) { userPaused_ = !userPaused_; updatePaused(); }
+    if (id == kNext) launchSelf(L"--next");
     if (id == kSettings) launchSelf(L"--settings");
     if (id == kTasks) launchSelf(L"--tasks");
+    if (id == kApps) launchSelf(L"--apps");
     if (id == kExit) DestroyWindow(window_);
+    if (id >= kSnapFirst) snapWindow(GetForegroundWindow(), (Snap)(id - kSnapFirst));
 }
 
 LRESULT App::handle(UINT message, WPARAM w, LPARAM l) {
     if (message == taskbarCreated_ && taskbarCreated_) {
+        // Explorer restarted: it forgot the reserved strip and shows its taskbar again.
         addTrayIcon();
-        rebuild();
+        SetTimer(window_, kScreens, 50, nullptr);
         return 0;
     }
     switch (message) {
-    case WM_TIMER: slowTick(); return 0;
-    case WM_DISPLAYCHANGE: rebuild(); return 0;
-    case WM_SETTINGCHANGE: if (w == SPI_SETWORKAREA) rebuild(); return 0;
+    case WM_TIMER:
+        if (w == kSoon) KillTimer(window_, kSoon);
+        // A moving dock comes first; everything else can wait until it rests.
+        if (w == kScreens || w == kWake) {
+            // An open menu still needs the bar or dock it belongs to, so the timer tries again later.
+            GUITHREADINFO state{sizeof(state)};
+            if (GetGUIThreadInfo(GetCurrentThreadId(), &state) && (state.flags & GUI_INMENUMODE)) return 0;
+            KillTimer(window_, w);
+            w == kWake ? wake() : rebuild();
+            // Paint again for the new sizes. If nothing changed, the finished painting is simply used again.
+            if (config_.picture.starts_with(L"scene:")) launchSelf(L"--use " + config_.picture);
+            return 0;
+        }
+        if (w != kPointer && dock_ && dock_->animating() && GetTickCount64() - tickedAt_ < 3000) SetTimer(window_, kSoon, 200, nullptr);
+        else if (w != kPointer) tick();
+        else if (dock_) dock_->trackPointer(screens_);
+        return 0;
+    // Monitors come and go in several steps, so wait until they have settled.
+    case WM_DISPLAYCHANGE: SetTimer(window_, kScreens, 700, nullptr); return 0;
+    case WM_POWERBROADCAST:
+        if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) SetTimer(window_, kWake, 1200, nullptr);
+        return TRUE;
+    case WM_WTSSESSION_CHANGE:
+        if (w == WTS_SESSION_UNLOCK || w == WTS_CONSOLE_CONNECT) SetTimer(window_, kWake, 600, nullptr);
+        return 0;
+    case WM_SETTINGCHANGE:
+        if (dock_) dock_->redraw();
+        break;
     case WM_HOTKEY: command((int)w); return 0;
+    case kReloadMessage: apply(); return 0;
+    case kRadioMessage:
+        MenuBar::forgetConnections();
+        tick();
+        return 0;
+    // Several windows often change at once; look when they have settled.
+    case kWindowsMessage:
+        for (auto& desk : desks_) if (desk.clock) desk.clock->place();
+        SetTimer(window_, kSoon, 50, nullptr);
+        return 0;
+    case kKeyMessage: specialKey((DWORD)w); return 0;
     case kTrayMessage:
         if (LOWORD(l) == WM_RBUTTONUP) showMenu();
         if (LOWORD(l) == WM_LBUTTONDBLCLK) command(kSettings);
         return 0;
-    case kReloadMessage: reload(); return 0;
-    case WM_WTSSESSION_CHANGE:
-        if (w == WTS_SESSION_LOCK) locked_ = true;
-        if (w == WTS_SESSION_UNLOCK) locked_ = false;
-        updatePaused();
-        return 0;
-    case WM_POWERBROADCAST:
-        if (w == PBT_POWERSETTINGCHANGE) {
-            displayOff_ = ((POWERBROADCAST_SETTING*)l)->Data[0] == 0;
-            updatePaused();
-        }
-        return TRUE;
     case WM_CLOSE: DestroyWindow(window_); return 0;
+    // Signing out or shutting down: leave everything the way Windows had it.
+    // Windows may end the program as soon as this returns, so nothing can wait until later.
+    case WM_ENDSESSION:
+        if (w) {
+            hiding_ = false;
+            desks_.clear();
+            dock_.reset();
+            setTaskbarHidden(false);
+            DestroyWindow(window_);
+        }
+        return 0;
     case WM_DESTROY: {
         NOTIFYICONDATAW icon{};
         icon.cbSize = sizeof(icon);
@@ -211,11 +375,7 @@ LRESULT App::handle(UINT message, WPARAM w, LPARAM l) {
 }
 
 int App::run() {
-    config_.load();
-    if (!gpu_.create()) {
-        MessageBoxW(nullptr, L"Wispdesk needs a Direct3D 11 capable graphics driver.", kAppName, MB_ICONERROR);
-        return 1;
-    }
+    SetUnhandledExceptionFilter([](EXCEPTION_POINTERS*) -> LONG { setTaskbarHidden(false); return EXCEPTION_CONTINUE_SEARCH; });
     WNDCLASSW c{};
     c.lpfnWndProc = proc;
     c.hInstance = instance_;
@@ -224,64 +384,115 @@ int App::run() {
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     CreateWindowExW(0, kRuntimeClass, kAppName, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance_, this);
     addTrayIcon();
-    RegisterHotKey(window_, kNext, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_RIGHT);
-    RegisterHotKey(window_, kPause, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
     WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION);
-    HPOWERNOTIFY display = RegisterPowerSettingNotification(window_, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
-    rebuild();
-    SetTimer(window_, kSlowTimer, 1000, nullptr);
-
-    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-    MSG message{};
-    while (message.message != WM_QUIT) {
-        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) && message.message != WM_QUIT) {
+    apply();
+    if (config_.picture.empty()) launchSelf(L"--use scene:ronin");
+    else if (config_.picture.starts_with(L"scene:") && config_.followTime) launchSelf(L"--use " + config_.picture);
+    SetTimer(window_, kSecond, 1000, nullptr);
+    SetTimer(window_, kPointer, 150, nullptr);
+    for (bool running = true; running;) {
+        MSG message;
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT) { running = false; break; }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        if (message.message == WM_QUIT) break;
-        if (gpu_.lost()) rebuild();
-        const int fps = onBattery_ && config_.battery == BatteryMode::Reduce ? std::max(5, config_.fps / 2) : config_.fps;
-        DWORD wait = INFINITE;
-        for (auto& surface : surfaces_) wait = std::min(wait, surface->tick(seconds(), fps));
-        if (wait == INFINITE) {
-            MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        } else {
-            LARGE_INTEGER due;
-            due.QuadPart = -(LONGLONG)wait * 10000;
-            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-            MsgWaitForMultipleObjectsEx(1, &timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        }
+        if (!running) break;
+        if (dock_ && dock_->animating()) {
+            dock_->frame();
+            DwmFlush(); // waits for the next screen refresh
+        } else WaitMessage();
     }
-    CloseHandle(timer);
-    UnregisterPowerSettingNotification(display);
-    surfaces_.clear();
-    panel_.reset();
-    if (restart_) launchSelf(L"--background");
-    else restoreStaticWallpaper();
+    hiding_ = false;
+    for (HWINEVENTHOOK h : {shown_, switched_, minimised_}) if (h) UnhookWinEvent(h);
+    if (hook_) UnhookWindowsHookEx(hook_);
+    desks_.clear();
+    dock_.reset();
+    setTaskbarHidden(false);
     return 0;
 }
+
+int report(const std::wstring& problem) {
+    HWND settings = FindWindowW(kSettingsClass, nullptr);
+    COPYDATASTRUCT data{kPictureResult, (DWORD)((problem.size() + 1) * sizeof(wchar_t)), (void*)problem.c_str()};
+    if (settings) SendMessageTimeoutW(settings, WM_COPYDATA, 0, (LPARAM)&data, SMTO_ABORTIFHUNG, 2000, nullptr);
+    return problem.empty() ? 0 : 1;
+}
 }
 
-void launchSelf(const wchar_t* arguments) {
+void launchSelf(const std::wstring& arguments) {
+#ifdef WISPDESK_TEST
+    // Tests note what would be started and leave the picture and the radios alone.
+    if (!arguments.starts_with(L"--guard") && !arguments.starts_with(L"--icons")) {
+        wchar_t log[MAX_PATH] = L"";
+        GetEnvironmentVariableW(L"WISPDESK_LOG", log, MAX_PATH);
+        if (FILE* file = _wfopen(log, L"a")) {
+            fwprintf(file, L"%ls\n", arguments.c_str());
+            fclose(file);
+        }
+        return;
+    }
+#endif
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    ShellExecuteW(nullptr, nullptr, exe, arguments, nullptr, SW_SHOWNORMAL);
+    // Started directly, which is quicker than asking the Windows shell to do it.
+    std::wstring command = L"\"" + std::wstring(exe) + L"\" " + arguments;
+    STARTUPINFOW start{};
+    start.cb = sizeof(start);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &start, &process)) return;
+    AllowSetForegroundWindow(process.dwProcessId);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const std::wstring_view args = arguments;
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    int count = 0;
+    wchar_t** arguments = CommandLineToArgvW(GetCommandLineW(), &count);
+    const std::wstring mode = count > 1 ? arguments[1] : L"", value = count > 2 ? arguments[2] : L"";
     HWND running = FindWindowW(kRuntimeClass, nullptr);
-    if (args.contains(L"--settings")) return showSettings(instance);
-    if (args.contains(L"--tasks")) return showTasks(instance);
-    if (args.contains(L"--exit")) {
+
+    if (mode == L"--radio") {
+        // Windows' radio interface wants a different threading model from the rest of the program.
+        CoUninitialize();
+        const bool done = count > 3 && switchRadio(value == L"wifi" ? Radio::Wifi : Radio::Bluetooth, !wcscmp(arguments[3], L"on"));
+        if (running) PostMessageW(running, kRadioMessage, 0, 0);
+        return done ? 0 : 1;
+    }
+    if (mode == L"--guard") {
+        CoUninitialize();
+        if (HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, wcstoul(value.c_str(), nullptr, 10))) {
+            SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+            WaitForSingleObject(parent, INFINITE);
+            CloseHandle(parent);
+        }
+        // Leave the taskbar alone if another copy of Wispdesk has already taken over.
+        if (!FindWindowW(kRuntimeClass, nullptr)) setTaskbarHidden(false);
+        return 0;
+    }
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token;
+    Gdiplus::GdiplusStartup(&token, &input, nullptr);
+    if (mode == L"--icons") return saveIcons(count, arguments);
+    LocalFree(arguments);
+    if (mode == L"--use") return report(usePicture(value));
+    if (mode == L"--next") return report(useNextPicture());
+    if (mode == L"--restore") {
+        setTaskbarHidden(false);
+        restoreOriginalPicture();
+        return 0;
+    }
+    if (mode == L"--exit") {
         if (running) PostMessageW(running, WM_CLOSE, 0, 0);
         return 0;
     }
+    if (mode == L"--settings") return showSettings(instance);
+    if (mode == L"--tasks") return showTasks(instance);
+    if (mode == L"--apps") return showApps(instance);
     if (running) {
-        if (!args.contains(L"--background")) launchSelf(L"--settings");
+        if (mode != L"--background") launchSelf(L"--settings");
         return 0;
     }
     return App(instance).run();

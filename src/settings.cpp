@@ -1,292 +1,434 @@
-#include "engine.h"
+#include "clock.h"
+#include "look.h"
+#include "pictures.h"
 #include "resource.h"
-#include "shaders.h"
+#include "scenes.h"
 #include "ui.h"
 #include <windowsx.h>
-#include <commctrl.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <shobjidl.h>
-#include <algorithm>
-#include <iterator>
+#include <wrl/client.h>
+#include <cmath>
+#include <map>
+
+using namespace Gdiplus;
+using Microsoft::WRL::ComPtr;
 
 namespace {
-enum Id { kList = 100, kMonitor, kAdd, kRemove, kFit, kFps, kScale, kBattery, kShuffle, kSpeed, kVolume, kClock, kStats, kTaskbar, kCovered, kStartup, kStatus };
-constexpr UINT_PTR kThumbnailTimer = 1;
-constexpr int kThumbWidth = 192, kThumbHeight = 108;
+constexpr wchar_t kMine[] = L"My pictures", kAllPhotos[] = L"All photos";
+constexpr float kRail = 190, kMargin = 28, kGap = 18, kTop = 104, kFooter = 46, kCardWidth = 236, kCaption = 34;
+enum Page { kScenes, kPhotos, kLibrary, kDesktop, kPageCount };
+struct PageInfo { wchar_t symbol; const wchar_t* name; const wchar_t* about; };
+constexpr PageInfo kPages[] = {
+    {0xE706, L"Scenes", L"Painted live at your screen's exact size, and lit by the time of day. Move across one to see its whole day."},
+    {0xE91B, L"Photos", L"Award-winning photographs from Wikimedia Commons, downloaded when you choose one."},
+    {0xE8B7, L"My pictures", L"Your own files. The clock and colours adapt to them too."},
+    {0xE713, L"Desktop", L"Choose how your desktop looks and behaves."}};
 
-struct Choice { const wchar_t* text; int value; };
-constexpr Choice kFits[] = {{L"Fill screen", 0}, {L"Fit inside", 1}, {L"Stretch", 2}};
-constexpr Choice kFpsChoices[] = {{L"15 FPS (lightest)", 15}, {L"24 FPS", 24}, {L"30 FPS", 30}, {L"60 FPS", 60}, {L"120 FPS", 120}};
-constexpr Choice kScales[] = {{L"50% (lightest)", 50}, {L"75%", 75}, {L"100% (sharpest)", 100}};
-constexpr Choice kBatteries[] = {{L"Same as plugged in", 0}, {L"Half frame rate", 1}, {L"Pause", 2}};
-constexpr Choice kShuffles[] = {{L"Off", 0}, {L"Every 5 minutes", 5}, {L"Every 15 minutes", 15}, {L"Every 30 minutes", 30}, {L"Every hour", 60}, {L"Every day", 1440}};
+struct Hit { RectF area; int kind, value; };
+enum Kind { kNav, kCard, kRemoveCard, kChip, kToggle, kChoice, kButton };
+enum Button { kAdd, kAbout, kRestore, kQuit, kPins };
 
-class SettingsWindow {
+class Studio {
 public:
     int run(HINSTANCE instance);
 
 private:
     static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handle(UINT, WPARAM, LPARAM);
-    HWND control(const wchar_t* type, const wchar_t* text, DWORD style, int id);
-    template <size_t N> void combo(int id, const wchar_t* label, const Choice (&choices)[N], int value);
-    void create();
-    void layout();
-    void fillList();
-    void loadNextThumbnail();
-    void readControls();
-    void apply(int item);
+    void paint();
+    void draw(Graphics& g, float w, float h);
+    void drawCards(Graphics& g, float w, float h);
+    void drawDesktop(Graphics& g, float w);
+    void button(Graphics& g, const RectF& area, const std::wstring& text, int id, bool strong = false);
+    void collect();
+    Bitmap* thumbnail(size_t index);
+    std::unique_ptr<Bitmap> sceneAt(const Scene& scene, float hour) const;
+    void click(const Hit& hit);
+    void use(size_t index);
+    void open(Page page);
+    void commit(bool reload = true);
     void addFiles(const std::vector<std::wstring>& paths);
     void browse();
-    void removeSelected();
-    void commit();
-    int px(int value) const { return MulDiv(value, dpi_, 96); }
-    HWND item(int id) const { return GetDlgItem(window_, id); }
-    int chosen(int id) const { return (int)ComboBox_GetItemData(item(id), ComboBox_GetCurSel(item(id))); }
+    void say(const std::wstring& text) { status_ = text; InvalidateRect(window_, nullptr, FALSE); }
+    const Hit* hitAt(float x, float y) const;
+    void describeCurrent();
 
-    HINSTANCE instance_ = nullptr;
     HWND window_ = nullptr;
-    HFONT font_ = nullptr;
-    HIMAGELIST images_ = nullptr;
-    int dpi_ = 96;
-    bool ready_ = false;
+    float scale_ = 1, scroll_ = 0, content_ = 0, mouseX_ = -1, mouseY_ = -1;
+    bool tracking_ = false;
+    Page page_ = kScenes;
     Config config_;
-    Gpu gpu_;
-    std::vector<std::wstring> sources_;
-    std::vector<std::pair<HWND, int>> labels_;
-    std::vector<MonitorInfo> monitors_;
-    size_t nextThumbnail_ = 0;
+    std::wstring genre_ = kAllPhotos, status_;
+    std::vector<std::wstring> ids_;
+    std::map<std::wstring, std::unique_ptr<Bitmap>> thumbs_;
+    std::vector<Hit> hits_;
+    int columns_ = 3, focus_ = -1;
 };
 
-HWND SettingsWindow::control(const wchar_t* type, const wchar_t* text, DWORD style, int id) {
-    HWND created = CreateWindowExW(0, type, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window_, (HMENU)(INT_PTR)id, instance_, nullptr);
-    SendMessageW(created, WM_SETFONT, (WPARAM)font_, FALSE);
-    return created;
+std::unique_ptr<Bitmap> fitted(Bitmap& source, int width, int height) {
+    if (source.GetLastStatus() != Ok) return nullptr;
+    const float w = (float)source.GetWidth(), h = (float)source.GetHeight(), k = std::max(width / w, height / h);
+    auto tile = std::make_unique<Bitmap>(width, height, PixelFormat32bppRGB);
+    Graphics g(tile.get());
+    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.DrawImage(&source, RectF(0, 0, (float)width, (float)height), (w - width / k) / 2, (h - height / k) / 2, width / k, height / k, UnitPixel);
+    return tile;
 }
 
-template <size_t N> void SettingsWindow::combo(int id, const wchar_t* label, const Choice (&choices)[N], int value) {
-    labels_.push_back({control(L"STATIC", label, SS_LEFT, 0), id});
-    HWND box = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, id);
-    int best = 0;
-    for (size_t i = 0; i < N; i++) {
-        ComboBox_AddString(box, choices[i].text);
-        ComboBox_SetItemData(box, i, choices[i].value);
-        if (std::abs(choices[i].value - value) < std::abs(choices[best].value - value)) best = (int)i;
-    }
-    ComboBox_SetCurSel(box, best);
+std::unique_ptr<Bitmap> Studio::sceneAt(const Scene& scene, float hour) const {
+    const int w = (int)(kCardWidth * scale_), h = w * 9 / 16;
+    Painting p = paintScene(scene, w, h, hour);
+    Bitmap view(w, h, w * 4, PixelFormat32bppRGB, p.pixels.data());
+    auto copy = std::make_unique<Bitmap>(w, h, PixelFormat32bppRGB);
+    Graphics(copy.get()).DrawImage(&view, 0, 0, w, h);
+    return copy;
 }
 
-void SettingsWindow::create() {
-    dpi_ = GetDpiForWindow(window_);
-    NONCLIENTMETRICSW metrics{};
-    metrics.cbSize = sizeof(metrics);
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi_);
-    font_ = CreateFontIndirectW(&metrics.lfMessageFont);
-
-    HWND list = control(WC_LISTVIEWW, L"Wallpapers", LVS_ICON | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_AUTOARRANGE | WS_TABSTOP | WS_BORDER, kList);
-    ListView_SetExtendedListViewStyle(list, LVS_EX_DOUBLEBUFFER);
-    ListView_SetBkColor(list, RGB(24, 26, 32));
-    ListView_SetTextBkColor(list, RGB(24, 26, 32));
-    ListView_SetTextColor(list, RGB(235, 237, 242));
-    images_ = ImageList_Create(px(kThumbWidth), px(kThumbHeight), ILC_COLOR32, 32, 16);
-    ListView_SetImageList(list, images_, LVSIL_NORMAL);
-    ListView_SetIconSpacing(list, px(kThumbWidth + 18), px(kThumbHeight + 44));
-
-    labels_.push_back({control(L"STATIC", L"Apply to", SS_LEFT, 0), kMonitor});
-    HWND monitor = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, kMonitor);
-    ComboBox_AddString(monitor, L"All monitors");
-    monitors_ = listMonitors();
-    for (size_t i = 0; i < monitors_.size(); i++) {
-        const RECT& r = monitors_[i].rect;
-        std::wstring text = L"Monitor " + std::to_wstring(i + 1) + L" (" + std::to_wstring(r.right - r.left) + L" x " + std::to_wstring(r.bottom - r.top) + L")";
-        ComboBox_AddString(monitor, text.c_str());
-    }
-    ComboBox_SetCurSel(monitor, 0);
-
-    combo(kFit, L"Picture and video fit", kFits, (int)config_.fit);
-    combo(kFps, L"Frame rate limit", kFpsChoices, config_.fps);
-    combo(kScale, L"Animated wallpaper quality", kScales, config_.renderScale);
-    combo(kBattery, L"On battery", kBatteries, (int)config_.battery);
-    combo(kShuffle, L"Shuffle", kShuffles, config_.shuffleMinutes);
-
-    labels_.push_back({control(L"STATIC", L"Speed", SS_LEFT, 0), kSpeed});
-    HWND speed = control(TRACKBAR_CLASSW, L"Speed", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, kSpeed);
-    SendMessageW(speed, TBM_SETRANGE, TRUE, MAKELPARAM(10, 200));
-    SendMessageW(speed, TBM_SETPOS, TRUE, config_.speed);
-    labels_.push_back({control(L"STATIC", L"Video volume", SS_LEFT, 0), kVolume});
-    HWND volume = control(TRACKBAR_CLASSW, L"Video volume", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, kVolume);
-    SendMessageW(volume, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-    SendMessageW(volume, TBM_SETPOS, TRUE, config_.volume);
-
-    const struct { int id; const wchar_t* text; bool on; } checks[] = {
-        {kClock, L"Desktop clock", config_.clock},
-        {kStats, L"Desktop system stats", config_.stats},
-        {kTaskbar, L"Stats on the taskbar", config_.taskbarStats},
-        {kCovered, L"Pause when hidden by windows", config_.pauseWhenCovered},
-        {kStartup, L"Start with Windows", startsWithWindows()},
-    };
-    for (auto& c : checks) Button_SetCheck(control(L"BUTTON", c.text, BS_AUTOCHECKBOX | WS_TABSTOP, c.id), c.on);
-    control(L"BUTTON", L"Add files...", BS_PUSHBUTTON | WS_TABSTOP, kAdd);
-    control(L"BUTTON", L"Remove", BS_PUSHBUTTON | WS_TABSTOP, kRemove);
-    control(L"STATIC", L"Click a wallpaper to use it. You can also drop videos, GIFs, pictures and .hlsl shaders here.", SS_LEFT | SS_NOPREFIX, kStatus);
-
-    DragAcceptFiles(window_, TRUE);
-    fillList();
-    layout();
-    ListView_EnsureVisible(list, std::max(0, ListView_GetNextItem(list, -1, LVNI_SELECTED)), FALSE);
-    ready_ = true;
-    SetTimer(window_, kThumbnailTimer, 1, nullptr);
-}
-
-void SettingsWindow::layout() {
-    RECT area;
-    GetClientRect(window_, &area);
-    const int margin = px(14), side = px(230), row = px(24), x = area.right - side - margin;
-    int y = margin;
-    auto place = [&](HWND h, int left, int top, int width, int height) { SetWindowPos(h, nullptr, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE); };
-    place(item(kList), margin, margin, x - margin * 2, area.bottom - margin * 3 - row);
-    place(item(kStatus), margin, area.bottom - margin - row + px(4), x - margin * 2, row);
-    for (auto& [label, id] : labels_) {
-        const bool slider = id == kSpeed || id == kVolume;
-        place(label, x, y, side, px(18));
-        place(item(id), x, y + px(18), side, slider ? px(26) : px(240));
-        y += slider ? px(48) : px(50);
-    }
-    for (int id : {kClock, kStats, kTaskbar, kCovered, kStartup}) {
-        place(item(id), x, y, side, row);
-        y += px(25);
-    }
-    y += px(8);
-    place(item(kAdd), x, y, side / 2 - px(4), px(30));
-    place(item(kRemove), x + side / 2 + px(4), y, side / 2 - px(4), px(30));
-    ListView_Arrange(item(kList), LVA_DEFAULT);
-}
-
-void SettingsWindow::fillList() {
-    HWND list = item(kList);
-    ListView_DeleteAllItems(list);
-    ImageList_RemoveAll(images_);
-    nextThumbnail_ = 0;
-    sources_.clear();
-    for (const auto& path : config_.library) sources_.push_back(path);
-    for (const auto& s : kShaders) sources_.push_back(std::wstring(L"shader:") + s.id);
-    for (size_t i = 0; i < sources_.size(); i++) {
-        std::wstring name = displayName(sources_[i]);
-        LVITEMW entry{};
-        entry.mask = LVIF_TEXT | LVIF_IMAGE;
-        entry.iItem = (int)i;
-        entry.iImage = I_IMAGENONE;
-        entry.pszText = name.data();
-        ListView_InsertItem(list, &entry);
-        if (sources_[i] == config_.wallpaper) ListView_SetItemState(list, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-    }
-}
-
-void SettingsWindow::loadNextThumbnail() {
-    if (nextThumbnail_ >= sources_.size()) {
-        KillTimer(window_, kThumbnailTimer);
-        return;
-    }
-    const size_t index = nextThumbnail_++;
-    const std::wstring& source = sources_[index];
-    const int width = px(kThumbWidth), height = px(kThumbHeight);
-    HBITMAP bitmap = nullptr;
-    if (kindOf(source) == SourceKind::Shader) {
-        std::string body;
-        if (source.starts_with(L"shader:")) {
-            for (const auto& s : kShaders) if (source.substr(7) == s.id) body = s.body;
-        } else body = readShaderFile(source);
-        std::vector<DWORD> pixels;
-        std::string error;
-        auto shader = gpu_.device || gpu_.create() ? gpu_.compile(body, &error) : nullptr;
-        if (shader && gpu_.snapshot(shader.Get(), width, height, 40, pixels)) bitmap = CreateBitmap(width, height, 1, 32, pixels.data());
+Bitmap* Studio::thumbnail(size_t index) {
+    const std::wstring& id = ids_[index];
+    auto found = thumbs_.find(id);
+    if (found != thumbs_.end()) return found->second.get();
+    const int w = (int)(kCardWidth * scale_), h = w * 9 / 16;
+    std::unique_ptr<Bitmap> made;
+    if (const Scene* scene = findScene(id)) {
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        made = sceneAt(*scene, now.wHour + now.wMinute / 60.f);
+    } else if (const Picture* picture = findPicture(id)) {
+        if (HRSRC resource = FindResourceW(nullptr, MAKEINTRESOURCEW(previewResource(*picture)), RT_RCDATA)) {
+            ComPtr<IStream> stream;
+            stream.Attach(SHCreateMemStream((const BYTE*)LockResource(LoadResource(nullptr, resource)), SizeofResource(nullptr, resource)));
+            Bitmap source(stream.Get());
+            made = fitted(source, w, h);
+        }
     } else {
-        ComPtr<IShellItemImageFactory> factory;
-        HBITMAP loaded = nullptr;
-        if (SUCCEEDED(SHCreateItemFromParsingName(source.c_str(), nullptr, IID_PPV_ARGS(&factory))) &&
-            SUCCEEDED(factory->GetImage({width, height}, SIIGBF_BIGGERSIZEOK, &loaded))) {
-            // Shell thumbnails keep their own shape, so crop them to fill the tile.
-            BITMAP info;
-            GetObjectW(loaded, sizeof(info), &info);
-            HDC screen = GetDC(nullptr), from = CreateCompatibleDC(screen), to = CreateCompatibleDC(screen);
-            bitmap = CreateCompatibleBitmap(screen, width, height);
-            HGDIOBJ a = SelectObject(from, loaded), b = SelectObject(to, bitmap);
-            const double scale = std::max((double)width / info.bmWidth, (double)height / info.bmHeight);
-            const int w = (int)(width / scale), h = (int)(height / scale);
-            SetStretchBltMode(to, HALFTONE);
-            StretchBlt(to, 0, 0, width, height, from, (info.bmWidth - w) / 2, (info.bmHeight - h) / 2, w, h, SRCCOPY);
-            SelectObject(from, a);
-            SelectObject(to, b);
-            DeleteDC(from);
-            DeleteDC(to);
-            ReleaseDC(nullptr, screen);
-            DeleteObject(loaded);
+        Bitmap source(id.c_str());
+        made = fitted(source, w, h);
+    }
+    return (thumbs_[id] = std::move(made)).get();
+}
+
+void Studio::collect() {
+    ids_.clear();
+    if (page_ == kScenes) for (const auto& s : scenes()) ids_.push_back(std::wstring(L"scene:") + s.id);
+    if (page_ == kPhotos) for (const auto& p : catalogue()) if (genre_ == kAllPhotos || genre_ == p.genre) ids_.push_back(std::wstring(kOnlinePrefix) + p.path);
+    if (page_ == kLibrary) ids_ = config_.library;
+}
+
+void Studio::open(Page page) {
+    page_ = page;
+    scroll_ = 0;
+    focus_ = -1;
+    collect();
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void Studio::describeCurrent() {
+    config_.load();
+    if (const Scene* s = findScene(config_.picture)) say(std::wstring(L"Now showing: ") + s->title);
+    else if (const Picture* p = findPicture(config_.picture)) say(std::wstring(p->title) + L", by " + p->author + L" (" + p->licence + L", Wikimedia Commons)");
+    else say(L"");
+}
+
+void Studio::button(Graphics& g, const RectF& a, const std::wstring& text, int id, bool strong) {
+    const Theme t = currentTheme();
+    const bool hover = a.Contains(mouseX_, mouseY_);
+    fillRound(g, a, a.Height / 2, strong ? t.accent : hover ? Color(46, 255, 255, 255) : Color(24, 255, 255, 255));
+    drawText(g, text, a, 13, strong ? Color(255, 18, 18, 22) : t.text, true, StringAlignmentCenter);
+    hits_.push_back({a, kButton, id});
+}
+
+void Studio::drawCards(Graphics& g, float w, float h) {
+    const Theme t = currentTheme();
+    float top = kTop;
+    if (page_ == kPhotos) {
+        std::vector<std::wstring> genres{kAllPhotos};
+        for (const auto& p : catalogue()) if (std::ranges::find(genres, p.genre) == genres.end()) genres.push_back(p.genre);
+        float x = kRail + kMargin;
+        for (size_t i = 0; i < genres.size(); i++) {
+            const float width = textWidth(genres[i], 12.5f, true) + 22;
+            if (x + width > w - kMargin) { x = kRail + kMargin; top += 34; }
+            const RectF chip(x, top - 6, width, 27);
+            const bool on = genres[i] == genre_, hover = chip.Contains(mouseX_, mouseY_);
+            fillRound(g, chip, 13.5f, on ? t.accent : Color(hover ? 44 : 22, 255, 255, 255));
+            drawText(g, genres[i], chip, 12.5f, on ? Color(255, 18, 18, 22) : t.text, true, StringAlignmentCenter);
+            hits_.push_back({chip, kChip, (int)i});
+            x += width + 7;
+        }
+        top += 38;
+    }
+    const float room = w - kRail - 2 * kMargin;
+    columns_ = std::max(1, (int)((room + kGap) / (kCardWidth * 0.92f + kGap)));
+    const float cw = (room - (columns_ - 1) * kGap) / columns_, ch = cw * 9 / 16, row = ch + kCaption + 8;
+    content_ = std::max(0.f, ((ids_.size() + columns_ - 1) / columns_) * row - (h - top - kFooter));
+    scroll_ = std::clamp(scroll_, 0.f, content_);
+    const RectF window(kRail, top - 5, w - kRail, h - top - kFooter + 5);
+    g.SetClip(window);
+    for (size_t i = 0; i < ids_.size(); i++) {
+        const float x = kRail + kMargin + (i % columns_) * (cw + kGap), y = top + (i / columns_) * row - scroll_;
+        if (y + row < top || y > h) continue;
+        const RectF card(x, y, cw, ch);
+        const bool visible = mouseY_ > window.Y && mouseY_ < window.GetBottom(), hover = visible && card.Contains(mouseX_, mouseY_), current = ids_[i] == config_.picture;
+        const Scene* scene = findScene(ids_[i]);
+        float hour = -1;
+        std::unique_ptr<Bitmap> scrub;
+        Bitmap* image = nullptr;
+        if (scene && hover) {
+            hour = std::clamp((mouseX_ - x) / cw, 0.f, 0.9999f) * 24;
+            scrub = sceneAt(*scene, hour);
+            image = scrub.get();
+        } else image = thumbnail(i);
+        if (current || hover || (int)i == focus_) fillRound(g, {x - 3.5f, y - 3.5f, cw + 7, ch + 7}, 15, current ? t.accent : Color(90, 255, 255, 255));
+        if (image) {
+            TextureBrush skin(image, WrapModeClamp);
+            skin.TranslateTransform(x, y);
+            skin.ScaleTransform(cw / image->GetWidth(), ch / image->GetHeight());
+            GraphicsPath path;
+            constexpr float d = 24;
+            path.AddArc(x, y, d, d, 180, 90);
+            path.AddArc(x + cw - d, y, d, d, 270, 90);
+            path.AddArc(x + cw - d, y + ch - d, d, d, 0, 90);
+            path.AddArc(x, y + ch - d, d, d, 90, 90);
+            path.CloseFigure();
+            g.FillPath(&skin, &path);
+        } else {
+            fillRound(g, card, 12, t.card);
+            drawText(g, L"No preview", card, 12, t.dim, false, StringAlignmentCenter);
+        }
+        std::wstring name;
+        if (scene) name = scene->title;
+        else if (const Picture* p = findPicture(ids_[i])) name = p->title;
+        else name = itemName(ids_[i]);
+        drawText(g, name, {x + 2, y + ch + 7, cw - 60, 20}, 13, current ? t.accent : t.text, true);
+        if (hour >= 0) {
+            wchar_t clock[16];
+            swprintf(clock, 16, L"%02d:%02d", (int)hour, (int)(std::fmod(hour, 1.f) * 6) * 10);
+            drawText(g, clock, {x + cw - 62, y + ch + 7, 60, 20}, 12, t.dim, false, StringAlignmentFar);
+            fillRound(g, {x + 12, y + ch - 12, cw - 24, 3}, 1.5f, Color(90, 255, 255, 255));
+            fillRound(g, {mouseX_ - 4, y + ch - 14.5f, 8, 8}, 4, Color(255, 255, 255, 255));
+        }
+        if (page_ == kLibrary && hover) {
+            const RectF cross(x + cw - 34, y + 8, 26, 26);
+            fillRound(g, cross, 13, Color(190, 15, 15, 18));
+            drawSymbol(g, 0xE711, cross, 11, t.text);
+            hits_.push_back({cross, kRemoveCard, (int)i});
+        }
+        if (visible || focus_ >= 0) hits_.push_back({card, kCard, (int)i});
+    }
+    g.ResetClip();
+    if (content_ > 0) {
+        const float track = h - top - kFooter - 8, size = std::max(36.f, track * track / (track + content_));
+        fillRound(g, {w - 10, top + (track - size) * scroll_ / content_, 4, size}, 2, Color(80, 255, 255, 255));
+    }
+    if (page_ == kLibrary) {
+        button(g, {w - kMargin - 140, 34, 140, 34}, L"Add pictures", kAdd, true);
+        if (ids_.empty()) drawText(g, L"Nothing here yet. Add pictures, or drop them on this window.", {kRail, h / 2 - 20, w - kRail, 40}, 15, t.dim, false, StringAlignmentCenter);
+    }
+}
+
+void Studio::drawDesktop(Graphics& g, float w) {
+    const Theme t = currentTheme();
+    const struct { const wchar_t *name, *about; bool on; } toggles[] = {
+        {L"Hide the Windows taskbar", L"The small arrow in the bar brings it back briefly.", config_.hideTaskbar},
+        {L"Wispdesk keys", L"For the Windows key and the volume keys.", config_.ownKeys},
+        {L"Follow the time of day", L"Scenes repaint every 10 minutes as the light changes.", config_.followTime},
+        {L"Clock in the wallpaper", L"Sits behind mountains, buildings and figures.", config_.clock},
+        {L"Bar at the top", L"System menu, search, load, battery, controls and clock.", config_.menuBar},
+        {L"Dock at the bottom", L"Drag icons to move them, or up to remove them.", config_.showDock},
+        {L"Tuck the dock away", L"Hides behind large windows until you touch the edge.", config_.dockAutoHide},
+        {L"Window keys", L"Ctrl+Alt with arrows, Enter or C to arrange windows.", config_.snapKeys},
+        {L"Start with Windows", L"Ready as soon as you sign in.", startsWithWindows()}};
+    const float x0 = kRail + kMargin, wide = (w - kRail - 2 * kMargin - kGap) / 2;
+    float y = kTop - 4;
+    for (int i = 0; i < 9; i++) {
+        const RectF row(x0 + (i % 2) * (wide + kGap), y + (i / 2) * 68, wide, 58);
+        const bool hover = row.Contains(mouseX_, mouseY_);
+        fillRound(g, row, 13, Color(hover ? 30 : 17, 255, 255, 255));
+        drawText(g, toggles[i].name, {row.X + 15, row.Y + 9, wide - 80, 20}, 13.5f, t.text, true);
+        drawText(g, toggles[i].about, {row.X + 15, row.Y + 30, wide - 82, 18}, 11.5f, t.dim);
+        const RectF track(row.GetRight() - 54, row.Y + 18, 40, 22);
+        fillRound(g, track, 11, toggles[i].on ? t.accent : Color(50, 255, 255, 255));
+        fillRound(g, {track.X + (toggles[i].on ? 20.5f : 2.5f), track.Y + 2.5f, 17, 17}, 8.5f, toggles[i].on ? Color(255, 18, 18, 22) : t.text);
+        hits_.push_back({row, kToggle, i});
+    }
+    y += 5 * 68 + 14;
+    auto choices = [&](const wchar_t* title, const std::vector<const wchar_t*>& names, int selected, int base) {
+        drawText(g, title, {x0, y, 210, 32}, 13.5f, t.text, true);
+        float x = x0 + 190;
+        for (size_t i = 0; i < names.size(); i++) {
+            const float width = textWidth(names[i], 12.5f, true) + 26;
+            const RectF chip(x, y + 2, width, 28);
+            const bool on = (int)i == selected;
+            fillRound(g, chip, 14, on ? t.accent : Color(chip.Contains(mouseX_, mouseY_) ? 44 : 22, 255, 255, 255));
+            drawText(g, names[i], chip, 12.5f, on ? Color(255, 18, 18, 22) : t.text, true, StringAlignmentCenter);
+            hits_.push_back({chip, kChoice, base + (int)i});
+            x += width + 7;
+        }
+        y += 42;
+    };
+    choices(L"Clock style", {L"Match the picture", L"Thin", L"Editorial", L"Monument"}, config_.clockStyle + 1, 0);
+    const int every[] = {0, 30, 60, 1440, 10080};
+    choices(L"Change picture", {L"Never", L"30 minutes", L"Hour", L"Day", L"Week"}, (int)(std::ranges::find(every, config_.shuffleMinutes) - every), 10);
+    y += 6;
+    button(g, {x0, y, 190, 34}, L"Restore my old wallpaper", kRestore);
+    button(g, {x0 + 202, y, 190, 34}, L"Copy taskbar apps to dock", kPins);
+    button(g, {x0 + 404, y, 130, 34}, L"Quit Wispdesk", kQuit);
+}
+
+void Studio::draw(Graphics& g, float w, float h) {
+    const Theme t = currentTheme();
+    hits_.clear();
+    g.Clear(Color(255, t.panel.GetR(), t.panel.GetG(), t.panel.GetB()));
+    SolidBrush rail(Color(60, 0, 0, 0));
+    g.FillRectangle(&rail, 0.f, 0.f, kRail, h);
+    SolidBrush accent(t.accent), hole(Color(255, (BYTE)(t.panel.GetR() * 3 / 4), (BYTE)(t.panel.GetG() * 3 / 4), (BYTE)(t.panel.GetB() * 3 / 4)));
+    g.FillEllipse(&accent, 24.f, 30.f, 26.f, 26.f);
+    g.FillEllipse(&hole, 32.5f, 28.f, 22.f, 22.f);
+    drawText(g, L"Wispdesk", {60, 28, 120, 30}, 17, t.text, true);
+    for (int i = 0; i < kPageCount; i++) {
+        const RectF tab(12, 88 + i * 44.f, kRail - 24, 38);
+        const bool on = i == page_;
+        if (on || tab.Contains(mouseX_, mouseY_)) fillRound(g, tab, 11, Color(on ? 34 : 16, 255, 255, 255));
+        drawSymbol(g, kPages[i].symbol, {tab.X + 10, tab.Y, 26, tab.Height}, 15, on ? t.accent : t.dim);
+        drawText(g, kPages[i].name, {tab.X + 44, tab.Y, 120, tab.Height}, 13.5f, on ? t.text : t.dim, true);
+        hits_.push_back({tab, kNav, i});
+    }
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    // The day at a glance: where the light is right now
+    const float hour = now.wHour + now.wMinute / 60.f, dayX = 24, dayW = kRail - 48, dayY = h - 40;
+    LinearGradientBrush sky(PointF(dayX, 0), PointF(dayX + dayW, 0), Color(255, 28, 36, 62), Color(255, 28, 36, 62));
+    const Color shades[] = {Color(255, 28, 36, 62), Color(255, 240, 146, 96), Color(255, 150, 196, 222), Color(255, 240, 128, 86), Color(255, 28, 36, 62)};
+    const REAL stops[] = {0, 0.27f, 0.5f, 0.75f, 1};
+    sky.SetInterpolationColors(shades, stops, 5);
+    g.FillRectangle(&sky, dayX, dayY, dayW, 4.f);
+    fillRound(g, {dayX + dayW * hour / 24 - 5, dayY - 3, 10, 10}, 5, t.text);
+    drawText(g, L"Light right now", {dayX, dayY - 26, dayW, 16}, 11, t.dim);
+
+    drawText(g, kPages[page_].name, {kRail + kMargin, 26, 400, 34}, 25, t.text, true);
+    drawText(g, kPages[page_].about, {kRail + kMargin, 62, w - kRail - 2 * kMargin, 20}, 12.5f, t.dim);
+    if (page_ == kDesktop) drawDesktop(g, w);
+    else drawCards(g, w, h);
+    const Picture* photo = findPicture(config_.picture);
+    drawText(g, status_, {kRail + kMargin, h - 36, w - kRail - 2 * kMargin - (photo ? 170 : 0), 24}, 12, t.dim);
+    if (photo && page_ != kDesktop) button(g, {w - kMargin - 156, h - 38, 156, 28}, L"Photographer's page", kAbout);
+}
+
+void Studio::paint() {
+    PAINTSTRUCT ps;
+    HDC screen = BeginPaint(window_, &ps);
+    RECT r;
+    GetClientRect(window_, &r);
+    if (r.right > 0 && r.bottom > 0) {
+        Bitmap frame(r.right, r.bottom, PixelFormat32bppRGB);
+        {
+            Graphics g(&frame);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            g.SetPixelOffsetMode(PixelOffsetModeHalf);
+            g.SetInterpolationMode(InterpolationModeHighQualityBilinear);
+            g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+            g.ScaleTransform(scale_, scale_);
+            draw(g, r.right / scale_, r.bottom / scale_);
+        }
+        Graphics(screen).DrawImage(&frame, 0, 0, r.right, r.bottom);
+    }
+    EndPaint(window_, &ps);
+}
+
+const Hit* Studio::hitAt(float x, float y) const {
+    for (const auto& h : hits_) if (h.area.Contains(x, y)) return &h;
+    return nullptr;
+}
+
+void Studio::commit(bool reload) {
+    config_.save();
+    if (HWND shell = FindWindowW(kRuntimeClass, nullptr); shell && reload) PostMessageW(shell, kReloadMessage, 0, 0);
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void Studio::use(size_t index) {
+    if (index >= ids_.size()) return;
+    say(findPicture(ids_[index]) ? L"Getting the full-quality picture..." : L"Painting...");
+    launchSelf(L"--use \"" + ids_[index] + L"\"");
+}
+
+void Studio::click(const Hit& hit) {
+    config_.load();
+    const int v = hit.value;
+    if (hit.kind == kNav) open((Page)v);
+    if (hit.kind == kCard) use(v);
+    if (hit.kind == kRemoveCard) {
+        config_.library.erase(config_.library.begin() + v);
+        commit(false);
+        collect();
+        say(L"Removed from the list. The file itself was not deleted.");
+    }
+    if (hit.kind == kChip) {
+        std::vector<std::wstring> genres{kAllPhotos};
+        for (const auto& p : catalogue()) if (std::ranges::find(genres, p.genre) == genres.end()) genres.push_back(p.genre);
+        genre_ = genres[v];
+        open(kPhotos);
+    }
+    if (hit.kind == kToggle) {
+        bool* values[] = {&config_.hideTaskbar, &config_.ownKeys, &config_.followTime, &config_.clock, &config_.menuBar, &config_.showDock, &config_.dockAutoHide, &config_.snapKeys};
+        if (v == 8) setStartsWithWindows(!startsWithWindows());
+        else *values[v] = !*values[v];
+        commit();
+    }
+    if (hit.kind == kChoice) {
+        const int every[] = {0, 30, 60, 1440, 10080};
+        if (v < 10) config_.clockStyle = v - 1;
+        else {
+            config_.shuffleMinutes = every[v - 10];
+            // Shuffle within whatever is on show now
+            const Picture* p = findPicture(config_.picture);
+            config_.genre = p ? kAllPhotos : findScene(config_.picture) ? L"Scenes" : kMine;
+        }
+        commit();
+    }
+    if (hit.kind == kButton) {
+        if (v == kAdd) browse();
+        if (v == kAbout) if (const Picture* p = findPicture(config_.picture)) openItem(picturePage(*p));
+        if (v == kRestore) {
+            restoreOriginalPicture();
+            config_.load();
+            if (HWND shell = FindWindowW(kRuntimeClass, nullptr)) PostMessageW(shell, kReloadMessage, 0, 0);
+            currentLook(true);
+            say(L"Your old wallpaper is back.");
+        }
+        if (v == kPins) {
+            config_.load();
+            config_.adoptTaskbarPins();
+            Config::saveDock(config_.dock);
+            commit();
+            say(L"The dock now has every app pinned to your Windows taskbar.");
+        }
+        if (v == kQuit) {
+            launchSelf(L"--exit");
+            DestroyWindow(window_);
         }
     }
-    if (!bitmap) return;
-    LVITEMW entry{};
-    entry.mask = LVIF_IMAGE;
-    entry.iItem = (int)index;
-    entry.iImage = ImageList_Add(images_, bitmap, nullptr);
-    DeleteObject(bitmap);
-    ListView_SetItem(item(kList), &entry);
 }
 
-void SettingsWindow::commit() {
-    config_.save();
-    if (HWND runtime = FindWindowW(kRuntimeClass, nullptr)) PostMessageW(runtime, kReloadMessage, 0, 0);
-}
-
-void SettingsWindow::readControls() {
-    // Reload first: shuffle or a hotkey may have changed the wallpaper while this window was open.
+void Studio::addFiles(const std::vector<std::wstring>& paths) {
     config_.load();
-    config_.fit = (Fit)chosen(kFit);
-    config_.fps = chosen(kFps);
-    config_.renderScale = chosen(kScale);
-    config_.battery = (BatteryMode)chosen(kBattery);
-    config_.shuffleMinutes = chosen(kShuffle);
-    config_.speed = (int)SendMessageW(item(kSpeed), TBM_GETPOS, 0, 0);
-    config_.volume = (int)SendMessageW(item(kVolume), TBM_GETPOS, 0, 0);
-    config_.clock = Button_GetCheck(item(kClock));
-    config_.stats = Button_GetCheck(item(kStats));
-    config_.taskbarStats = Button_GetCheck(item(kTaskbar));
-    config_.pauseWhenCovered = Button_GetCheck(item(kCovered));
-    commit();
-}
-
-void SettingsWindow::apply(int index) {
-    if (index < 0 || index >= (int)sources_.size()) return;
-    config_.load();
-    const int monitor = ComboBox_GetCurSel(item(kMonitor));
-    if (monitor <= 0) {
-        config_.wallpaper = sources_[index];
-        config_.perMonitor.clear();
-    } else config_.perMonitor[monitors_[monitor - 1].device] = sources_[index];
-    commit();
-}
-
-void SettingsWindow::addFiles(const std::vector<std::wstring>& paths) {
-    config_.load();
-    std::wstring rejected;
     int added = 0;
-    for (const auto& path : paths) {
-        if (kindOf(path) == SourceKind::None) { rejected = displayName(path); continue; }
-        if (std::ranges::find(config_.library, path) != config_.library.end()) continue;
+    for (const auto& path : paths) if (isPictureFile(path) && std::ranges::find(config_.library, path) == config_.library.end()) {
         config_.library.insert(config_.library.begin(), path);
         added++;
     }
-    commit();
-    fillList();
-    SetTimer(window_, kThumbnailTimer, 1, nullptr);
-    std::wstring status = L"Added " + std::to_wstring(added) + (added == 1 ? L" wallpaper." : L" wallpapers.");
-    if (!rejected.empty()) status += L" Unsupported file type: " + rejected;
-    SetWindowTextW(item(kStatus), status.c_str());
+    commit(false);
+    open(kLibrary);
+    say(added ? L"Added " + std::to_wstring(added) + (added == 1 ? L" picture." : L" pictures.") : L"Nothing added. Wispdesk uses JPG, PNG, BMP, TIFF, WebP, HEIC and AVIF pictures.");
 }
 
-void SettingsWindow::browse() {
+void Studio::browse() {
     ComPtr<IFileOpenDialog> dialog;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return;
-    const COMDLG_FILTERSPEC filters[] = {{L"Wallpapers", L"*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.avi;*.wmv;*.gif;*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.tif;*.tiff;*.heic;*.avif;*.jxr;*.hlsl"}};
+    const COMDLG_FILTERSPEC filters[] = {{L"Pictures", L"*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.webp;*.heic;*.avif;*.jxr"}};
     dialog->SetFileTypes(1, filters);
     dialog->SetOptions(FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
     ComPtr<IShellItemArray> items;
@@ -303,31 +445,73 @@ void SettingsWindow::browse() {
     addFiles(paths);
 }
 
-void SettingsWindow::removeSelected() {
-    const int index = ListView_GetNextItem(item(kList), -1, LVNI_SELECTED);
-    if (index < 0) return;
-    if (sources_[index].starts_with(L"shader:")) {
-        SetWindowTextW(item(kStatus), L"Built-in wallpapers can't be removed.");
-        return;
-    }
-    config_.load();
-    std::erase(config_.library, sources_[index]);
-    if (config_.wallpaper == sources_[index]) config_.wallpaper = kFallback;
-    std::erase_if(config_.perMonitor, [&](auto& entry) { return entry.second == sources_[index]; });
-    commit();
-    fillList();
-    SetTimer(window_, kThumbnailTimer, 1, nullptr);
-    SetWindowTextW(item(kStatus), L"Removed from the list. The file itself was not deleted.");
-}
-
-LRESULT SettingsWindow::handle(UINT message, WPARAM w, LPARAM l) {
+LRESULT Studio::handle(UINT message, WPARAM w, LPARAM l) {
     switch (message) {
-    case WM_CREATE: create(); return 0;
-    case WM_SIZE: if (ready_) layout(); return 0;
-    case WM_TIMER: loadNextThumbnail(); return 0;
-    case WM_GETMINMAXINFO: ((MINMAXINFO*)l)->ptMinTrackSize = {px(720), px(660)}; return 0;
-    case WM_CTLCOLORSTATIC: SetBkMode((HDC)w, TRANSPARENT); return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
-    case WM_HSCROLL: if (LOWORD(w) == TB_ENDTRACK) readControls(); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: paint(); return 0;
+    case WM_SIZE: InvalidateRect(window_, nullptr, FALSE); return 0;
+    case WM_DPICHANGED: {
+        scale_ = HIWORD(w) / 96.f;
+        thumbs_.clear();
+        const RECT& r = *(RECT*)l;
+        SetWindowPos(window_, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_GETMINMAXINFO: ((MINMAXINFO*)l)->ptMinTrackSize = {(LONG)(860 * scale_), (LONG)(660 * scale_)}; return 0;
+    case WM_MOUSEMOVE: {
+        const float x = GET_X_LPARAM(l) / scale_, y = GET_Y_LPARAM(l) / scale_;
+        if (x == mouseX_ && y == mouseY_) return 0;
+        mouseX_ = x;
+        mouseY_ = y;
+        if (!tracking_) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
+            tracking_ = TrackMouseEvent(&track);
+        }
+        SetCursor(LoadCursorW(nullptr, hitAt(x, y) ? IDC_HAND : IDC_ARROW));
+        InvalidateRect(window_, nullptr, FALSE);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        tracking_ = false;
+        mouseX_ = mouseY_ = -1;
+        InvalidateRect(window_, nullptr, FALSE);
+        return 0;
+    case WM_MOUSEWHEEL:
+        scroll_ = std::clamp(scroll_ - GET_WHEEL_DELTA_WPARAM(w) * 0.9f, 0.f, content_);
+        InvalidateRect(window_, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONUP:
+        focus_ = -1;
+        if (const Hit* found = hitAt(GET_X_LPARAM(l) / scale_, GET_Y_LPARAM(l) / scale_)) {
+            const Hit hit = *found;
+            click(hit);
+        }
+        return 0;
+    case WM_KEYDOWN: {
+        if (w == VK_TAB) open((Page)((page_ + (GetKeyState(VK_SHIFT) < 0 ? kPageCount - 1 : 1)) % kPageCount));
+        if (page_ == kDesktop || ids_.empty()) return 0;
+        const int step = w == VK_RIGHT ? 1 : w == VK_LEFT ? -1 : w == VK_DOWN ? columns_ : w == VK_UP ? -columns_ : 0;
+        if (step) {
+            focus_ = focus_ < 0 ? 0 : std::clamp(focus_ + step, 0, (int)ids_.size() - 1);
+            RECT r;
+            GetClientRect(window_, &r);
+            const float cw = (r.right / scale_ - kRail - 2 * kMargin - (columns_ - 1) * kGap) / columns_, row = cw * 9 / 16 + kCaption + 8, at = (focus_ / columns_) * row, view = r.bottom / scale_ - kTop - 80 - kFooter;
+            scroll_ = std::clamp(std::clamp(scroll_, at + row - view, at), 0.f, content_);
+            InvalidateRect(window_, nullptr, FALSE);
+        }
+        if (w == VK_RETURN && focus_ >= 0) use(focus_);
+        return 0;
+    }
+    case WM_COPYDATA: {
+        const auto* data = (COPYDATASTRUCT*)l;
+        if (data->dwData != kPictureResult || data->cbData < sizeof(wchar_t)) return FALSE;
+        const std::wstring problem((const wchar_t*)data->lpData, data->cbData / sizeof(wchar_t) - 1);
+        currentLook(true);
+        darkTitleBar(window_);
+        if (problem.empty()) describeCurrent();
+        else say(problem);
+        return TRUE;
+    }
     case WM_DROPFILES: {
         std::vector<std::wstring> paths;
         const UINT count = DragQueryFileW((HDROP)w, 0xFFFFFFFF, nullptr, 0);
@@ -340,61 +524,45 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM w, LPARAM l) {
         addFiles(paths);
         return 0;
     }
-    case WM_NOTIFY: {
-        auto* header = (NMHDR*)l;
-        if (header->idFrom == kList && (header->code == NM_CLICK || header->code == LVN_ITEMACTIVATE)) apply(((NMITEMACTIVATE*)l)->iItem);
-        return 0;
-    }
-    case WM_COMMAND: {
-        const int id = LOWORD(w), code = HIWORD(w);
-        if (!ready_) return 0;
-        if (id == kAdd) browse();
-        else if (id == kRemove) removeSelected();
-        else if (id == kStartup) setStartsWithWindows(Button_GetCheck(item(kStartup)));
-        else if (id >= kClock && id <= kCovered) readControls();
-        else if (id >= kFit && id <= kShuffle && code == CBN_SELCHANGE) readControls();
-        return 0;
-    }
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(window_, message, w, l);
 }
 
-LRESULT CALLBACK SettingsWindow::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
+LRESULT CALLBACK Studio::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
     if (message == WM_NCCREATE) {
-        auto* self = (SettingsWindow*)((CREATESTRUCTW*)l)->lpCreateParams;
+        auto* self = (Studio*)((CREATESTRUCTW*)l)->lpCreateParams;
         self->window_ = window;
         SetWindowLongPtrW(window, GWLP_USERDATA, (LONG_PTR)self);
     }
-    auto* self = (SettingsWindow*)GetWindowLongPtrW(window, GWLP_USERDATA);
+    auto* self = (Studio*)GetWindowLongPtrW(window, GWLP_USERDATA);
     return self ? self->handle(message, w, l) : DefWindowProcW(window, message, w, l);
 }
 
-int SettingsWindow::run(HINSTANCE instance) {
-    constexpr wchar_t name[] = L"WispdeskSettings";
-    if (HWND open = FindWindowW(name, nullptr)) {
+int Studio::run(HINSTANCE instance) {
+    if (HWND open = FindWindowW(kSettingsClass, nullptr)) {
+        if (IsIconic(open)) ShowWindow(open, SW_RESTORE);
         SetForegroundWindow(open);
         return 0;
     }
-    instance_ = instance;
-    config_.load();
+    scale_ = GetDpiForSystem() / 96.f;
     if (!FindWindowW(kRuntimeClass, nullptr)) launchSelf(L"--background");
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
-    InitCommonControlsEx(&controls);
     WNDCLASSEXW c{sizeof(c)};
     c.lpfnWndProc = proc;
     c.hInstance = instance;
-    c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    c.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     c.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP));
-    c.lpszClassName = name;
+    c.lpszClassName = kSettingsClass;
     RegisterClassExW(&c);
-    const int dpi = GetDpiForSystem();
-    CreateWindowExW(0, name, L"Wispdesk", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(1100, dpi, 96), MulDiv(720, dpi, 96),
-                    nullptr, nullptr, instance, this);
+    RECT work;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const int width = std::min<int>((int)(1040 * scale_), work.right - work.left), height = std::min<int>((int)(740 * scale_), work.bottom - work.top);
+    CreateWindowExW(WS_EX_ACCEPTFILES, kSettingsClass, L"Wispdesk", WS_OVERLAPPEDWINDOW, (work.left + work.right - width) / 2, (work.top + work.bottom - height) / 2, width, height, nullptr, nullptr, instance, this);
+    describeCurrent();
+    open(findPicture(config_.picture) ? kPhotos : kScenes);
+    darkTitleBar(window_);
+    ShowWindow(window_, SW_SHOW);
     MSG message;
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        if (IsDialogMessageW(window_, &message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -402,4 +570,4 @@ int SettingsWindow::run(HINSTANCE instance) {
 }
 }
 
-int showSettings(HINSTANCE instance) { return SettingsWindow().run(instance); }
+int showSettings(HINSTANCE instance) { return Studio().run(instance); }

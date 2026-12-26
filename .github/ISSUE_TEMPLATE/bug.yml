@@ -1,0 +1,27 @@
+name: Something is wrong
+description: A bug, a crash, or something that looks off
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened, and what did you expect?
+      description: A screenshot helps. Please hide anything private in it.
+    validations: {required: true}
+  - type: textarea
+    attributes:
+      label: How can we make it happen again?
+  - type: input
+    attributes:
+      label: Wispdesk version
+      placeholder: "2.0.0"
+    validations: {required: true}
+  - type: input
+    attributes:
+      label: Windows version
+      description: Press Windows+R and run winver
+      placeholder: Windows 11 24H2
+    validations: {required: true}
+  - type: input
+    attributes:
+      label: Screens
+      placeholder: "Two, 1920x1080 at 100% and 2560x1440 at 125%"

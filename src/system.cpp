@@ -32,30 +32,36 @@ const Stats& StatsSampler::sample() {
     current_.memoryTotalGb = memory.ullTotalPhys / 1073741824.0;
     current_.memoryUsedGb = (memory.ullTotalPhys - memory.ullAvailPhys) / 1073741824.0;
 
-    MIB_IF_TABLE2* table = nullptr;
-    if (GetIfTable2(&table) == NO_ERROR) {
-        ULONGLONG received = 0, sent = 0;
-        for (ULONG i = 0; i < table->NumEntries; i++) {
-            const auto& row = table->Table[i];
-            // Filter and virtual interfaces repeat the traffic of the hardware one beneath them.
-            if (!row.InterfaceAndOperStatusFlags.HardwareInterface || row.OperStatus != IfOperStatusUp) continue;
-            received += row.InOctets;
-            sent += row.OutOctets;
-        }
-        FreeMibTable(table);
-        ULONGLONG now = GetTickCount64();
-        double seconds = (now - tick_) / 1000.0;
-        if (tick_ && seconds > 0 && received >= received_ && sent >= sent_) {
-            current_.downBytesPerSecond = (received - received_) / seconds;
-            current_.upBytesPerSecond = (sent - sent_) / seconds;
-        }
-        received_ = received;
-        sent_ = sent;
-        tick_ = now;
+    // Only the connection in use is read; listing every adapter takes many times longer.
+    const ULONGLONG now = GetTickCount64();
+    if (!route_ || now - routeAt_ > 3000) {
+        routeAt_ = now;
+        // Which connection leads to the internet. This only looks at the routing table; nothing is sent.
+        DWORD route = 0;
+        if (GetBestInterface(0x08080808, &route) != NO_ERROR) route = 0;
+        if (route != route_) tick_ = 0;
+        route_ = current_.route = route;
     }
-
-    ULARGE_INTEGER available;
-    if (GetDiskFreeSpaceExW(nullptr, &available, nullptr, nullptr)) current_.diskFreeGb = available.QuadPart / 1073741824.0;
+    MIB_IF_ROW2 row{};
+    row.InterfaceIndex = route_;
+    current_.downBytesPerSecond = current_.upBytesPerSecond = 0;
+    current_.wired = false;
+    if (route_ && GetIfEntry2(&row) == NO_ERROR) {
+        current_.wired = row.Type == IF_TYPE_ETHERNET_CSMACD && row.InterfaceAndOperStatusFlags.HardwareInterface && row.PhysicalMediumType != NdisPhysicalMediumBluetooth;
+        // Window changes can ask again within a fraction of a second, which is too short to measure a speed.
+        if (tick_ && now - tick_ < 700) {
+            current_.downBytesPerSecond = down_;
+            current_.upBytesPerSecond = up_;
+        } else {
+            const double seconds = (now - tick_) / 1000.0;
+            const bool known = tick_ && row.InOctets >= received_ && row.OutOctets >= sent_;
+            current_.downBytesPerSecond = down_ = known ? (row.InOctets - received_) / seconds : 0;
+            current_.upBytesPerSecond = up_ = known ? (row.OutOctets - sent_) / seconds : 0;
+            received_ = row.InOctets;
+            sent_ = row.OutOctets;
+            tick_ = now;
+        }
+    } else tick_ = 0;
 
     SYSTEM_POWER_STATUS power;
     if (GetSystemPowerStatus(&power)) {
@@ -72,80 +78,96 @@ std::wstring formatRate(double bytes) {
     return text;
 }
 
-DesktopHost findDesktopHost() {
-    HWND progman = FindWindowW(L"Progman", nullptr);
-    // Undocumented but long-standing: asks Explorer to create the layer behind the desktop icons.
-    SendMessageTimeoutW(progman, 0x052C, 0xD, 1, SMTO_NORMAL, 1000, nullptr);
-
-    if (HWND icons = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) {
-        // Windows 11 24H2 and later draw icons and wallpaper as children of Progman itself.
-        if (GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) return {progman, icons};
+std::vector<Screen> screens() {
+    std::vector<Screen> all;
+#ifdef WISPDESK_TEST
+    // Tests can cut one monitor into several. A file says how: "left,top,right,bottom,percent;..."
+    wchar_t text[400] = L"", path[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"WISPDESK_SCREENS", path, MAX_PATH);
+    if (FILE* file = _wfopen(path, L"r")) {
+        fgetws(text, 400, file);
+        fclose(file);
     }
-    HWND behind = nullptr;
-    EnumWindows([](HWND window, LPARAM result) -> BOOL {
-        if (!FindWindowExW(window, nullptr, L"SHELLDLL_DefView", nullptr)) return TRUE;
-        *(HWND*)result = FindWindowExW(nullptr, window, L"WorkerW", nullptr);
-        return *(HWND*)result == nullptr;
-    }, (LPARAM)&behind);
-    return {behind ? behind : progman, nullptr};
-}
-
-void attachToDesktop(HWND window, const DesktopHost& host, const RECT& screenRect) {
-    if (GetParent(window) != host.parent) {
-        SetWindowLongPtrW(window, GWL_STYLE, (GetWindowLongPtrW(window, GWL_STYLE) & ~WS_POPUP) | WS_CHILD);
-        SetParent(window, host.parent);
+    for (const wchar_t* at = text; at && *at; at = wcschr(at, L';'), at = at ? at + 1 : nullptr) {
+        Screen s;
+        int percent = 100;
+        if (swscanf(at, L"%ld,%ld,%ld,%ld,%d", &s.area.left, &s.area.top, &s.area.right, &s.area.bottom, &percent) != 5) break;
+        s.work = s.area;
+        s.work.top += 60 * percent / 100;
+        s.scale = percent / 100.f;
+        all.push_back(s);
     }
-    RECT rect = screenRect;
-    MapWindowPoints(nullptr, host.parent, (POINT*)&rect, 2);
-    SetWindowPos(window, host.icons ? host.icons : HWND_TOP, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
-}
-
-void restoreStaticWallpaper() {
-    wchar_t path[MAX_PATH] = L"";
-    SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, path, 0);
-    SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, path, 0);
-}
-
-std::vector<MonitorInfo> listMonitors() {
-    std::vector<MonitorInfo> monitors;
-    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR handle, HDC, LPRECT, LPARAM out) -> BOOL {
-        MONITORINFOEXW info{};
-        info.cbSize = sizeof(info);
-        GetMonitorInfoW(handle, &info);
-        UINT dpi = 96, unused;
-        GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &dpi, &unused);
-        ((std::vector<MonitorInfo>*)out)->push_back({info.szDevice, info.rcMonitor, info.rcWork, dpi});
+    if (!all.empty()) return all;
+#endif
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM out) -> BOOL {
+        auto& list = *(std::vector<Screen>*)out;
+        MONITORINFO info{sizeof(info)};
+        UINT x = 96, y = 96;
+        if (!GetMonitorInfoW(monitor, &info)) return TRUE;
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y);
+        Screen s;
+        s.area = info.rcMonitor;
+        s.work = info.rcWork;
+        s.scale = x / 96.f;
+        list.insert(info.dwFlags & MONITORINFOF_PRIMARY ? list.begin() : list.end(), s);
         return TRUE;
-    }, (LPARAM)&monitors);
-    return monitors;
+    }, (LPARAM)&all);
+    // Windows reports no monitor at all for a moment while one is being plugged in.
+    if (all.empty()) {
+        Screen s;
+        s.area = s.work = {0, 0, std::max(640, GetSystemMetrics(SM_CXSCREEN)), std::max(480, GetSystemMetrics(SM_CYSCREEN))};
+        all.push_back(s);
+    }
+    return all;
 }
 
-std::vector<bool> coveredMonitors(const std::vector<MonitorInfo>& monitors) {
-    struct Context {
-        const std::vector<MonitorInfo>& monitors;
-        std::vector<bool> covered;
-    } context{monitors, std::vector<bool>(monitors.size())};
-
+void readCoverage(std::vector<Screen>& all) {
+    for (auto& s : all) s.covered = s.fullScreen = false;
     EnumWindows([](HWND window, LPARAM param) -> BOOL {
-        auto& c = *(Context*)param;
-        if (!IsWindowVisible(window) || IsIconic(window)) return TRUE;
-        LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        if (style & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)) return TRUE;
-        BYTE alpha = 255;
-        DWORD flags = 0;
-        if ((style & WS_EX_LAYERED) && GetLayeredWindowAttributes(window, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha < 255) return TRUE;
+        if (!IsWindowVisible(window) || IsIconic(window) || (GetWindowLongPtrW(window, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW))) return TRUE;
         DWORD cloaked = 0;
         DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-        auto name = className(window);
+        const auto name = className(window);
         if (cloaked || name == L"Progman" || name == L"WorkerW" || name == L"Shell_TrayWnd") return TRUE;
         RECT rect;
         if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &rect, sizeof(rect)))) return TRUE;
-        for (size_t i = 0; i < c.monitors.size(); i++) {
-            const RECT& work = c.monitors[i].work;
-            if (rect.left <= work.left && rect.top <= work.top && rect.right >= work.right && rect.bottom >= work.bottom) c.covered[i] = true;
+        const auto contains = [&](const RECT& r) { return rect.left <= r.left && rect.top <= r.top && rect.right >= r.right && rect.bottom >= r.bottom; };
+        for (auto& s : *(std::vector<Screen>*)param) {
+            if (contains(s.work)) s.covered = true;
+            if (contains(s.area) && window == GetForegroundWindow()) s.fullScreen = true;
         }
         return TRUE;
-    }, (LPARAM)&context);
-    return context.covered;
+    }, (LPARAM)&all);
+}
+
+void snapWindow(HWND window, Snap where) {
+    const auto name = className(window);
+    if (!window || name == L"Progman" || name == L"WorkerW" || !(GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION)) return;
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+    if (where == Snap::Fill) {
+        ShowWindowAsync(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
+        return;
+    }
+    if (IsZoomed(window) || IsIconic(window)) ShowWindow(window, SW_RESTORE);
+    RECT area = monitor.rcWork, outer, frame;
+    const LONG middleX = (area.left + area.right) / 2, middleY = (area.top + area.bottom) / 2;
+    GetWindowRect(window, &outer);
+    if (where == Snap::Center) {
+        const LONG w = outer.right - outer.left, h = outer.bottom - outer.top;
+        SetWindowPos(window, nullptr, middleX - w / 2, middleY - h / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        return;
+    }
+    if (where == Snap::Left) area.right = middleX;
+    if (where == Snap::Right) area.left = middleX;
+    if (where == Snap::Top) area.bottom = middleY;
+    if (where == Snap::Bottom) area.top = middleY;
+    // Windows adds invisible resize borders around the frame people see.
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)))) {
+        area.left -= frame.left - outer.left;
+        area.top -= frame.top - outer.top;
+        area.right += outer.right - frame.right;
+        area.bottom += outer.bottom - frame.bottom;
+    }
+    SetWindowPos(window, nullptr, area.left, area.top, area.right - area.left, area.bottom - area.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
