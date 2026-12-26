@@ -133,9 +133,10 @@ std::vector<HWND> appWindows() {
         if (!IsWindowVisible(window) || !GetWindowTextLengthW(window) || (style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return TRUE;
 #ifdef WISPDESK_TEST
         // Tests must never be able to touch anybody's real windows.
-        wchar_t title[32] = L"";
+        wchar_t title[32] = L"", ours[32] = L"Wispdesk test ";
+        GetEnvironmentVariableW(L"WISPDESK_WINDOWS", ours, 32);
         GetWindowTextW(window, title, 32);
-        if (wcsncmp(title, L"Wispdesk test ", 14)) return TRUE;
+        if (wcsncmp(title, ours, wcslen(ours))) return TRUE;
 #endif
         if (GetWindow(window, GW_OWNER) && !(style & WS_EX_APPWINDOW)) return TRUE;
         DWORD cloaked = 0;

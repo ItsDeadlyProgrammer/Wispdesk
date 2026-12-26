@@ -75,6 +75,9 @@ Wifi readWifi(bool radio) {
         }
     }
     release(list);
+#ifdef WISPDESK_TEST
+    if (wifi.connected) wifi.name = L"Home";  // keeps the real name out of recordings
+#endif
     return wifi;
 }
 
@@ -116,5 +119,8 @@ Bluetooth readBluetooth() {
         }
     }
     if (library) FreeLibrary(library);
+#ifdef WISPDESK_TEST
+    if (state.devices) state.device = L"Headphones";
+#endif
     return state;
 }

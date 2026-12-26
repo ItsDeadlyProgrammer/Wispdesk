@@ -46,7 +46,7 @@ Scenes must be your own work. Please don't copy existing artwork, characters or 
 
 ## Try several monitors with only one
 
-`python build.py --test` makes `build\test\wispdesk-test.exe`. Its dock sees only windows whose title starts with `Wispdesk test `, so experiments can't touch your real ones, and it leaves your wallpaper alone. Set `WISPDESK_SCREENS` to the path of a text file such as this, which splits a 1920x1080 screen into two monitors at 100% and 125% scaling:
+`python build.py --test` makes `build\test\wispdesk-test.exe`. Its dock sees only windows whose title starts with `Wispdesk test `, so experiments can't touch your real ones, and it shows your network as "Home". Set `WISPDESK_DATA` to an empty folder to give it settings of its own. Set `WISPDESK_SCREENS` to the path of a text file such as this, which splits a 1920x1080 screen into two monitors at 100% and 125% scaling:
 
 ```
 0,0,960,1080,100;960,0,1920,1080,125

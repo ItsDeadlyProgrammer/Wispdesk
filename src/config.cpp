@@ -71,6 +71,11 @@ std::wstring dataDirectory() {
         std::wstring path;
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &base))) path = std::wstring(base) + L"\\" + kAppName;
         CoTaskMemFree(base);
+#ifdef WISPDESK_TEST
+        // Tests and recordings can keep their own settings.
+        wchar_t own[MAX_PATH] = L"";
+        if (GetEnvironmentVariableW(L"WISPDESK_DATA", own, MAX_PATH)) path = own;
+#endif
         CreateDirectoryW(path.c_str(), nullptr);
         return path;
     }();

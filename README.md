@@ -2,7 +2,7 @@
 
 A desktop that matches its wallpaper. Wispdesk paints original scenes at your screen's exact size, lights them by the time of day, sets the clock behind the mountains and towers, and colours the bar, dock and windows to match. One small native program that uses under 10 MB of memory. No installer, account, ads or telemetry.
 
-![The Ronin scene with its clock, bar and dock](docs/desktop.jpg)
+![A short tour: the dock, window previews, control panel, scenes and gallery](docs/demo.webp)
 
 ## Download
 
