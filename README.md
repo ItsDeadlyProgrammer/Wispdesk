@@ -67,7 +67,7 @@ They come from the [Featured pictures](https://commons.wikimedia.org/wiki/Common
 - It goes online only to download a picture from `upload.wikimedia.org` when you choose one or when pictures change automatically. The last 8 downloads are kept.
 - To use the Windows and volume keys it installs a keyboard hook. The hook acts only on those keys, and never stores or sends anything you type. Turn off "Wispdesk keys" to remove it. The code is `App::keyboard` in [main.cpp](src/main.cpp).
 - It never asks for administrator rights or injects code into other programs.
-- It stores its files in `%APPDATA%\Wispdesk`, and adds one startup entry only if you turn on "Start with Windows".
+- It stores its files in `%APPDATA%\Wispdesk`, and adds one startup entry (a sign-in task) only if you turn on "Start with Windows".
 
 The files are **not code-signed**, because certificates cost money. Windows SmartScreen may warn about an unknown publisher, and an antivirus can wrongly flag any new unsigned program. If yours does, don't switch it off: check the file as above, build it yourself, or report it in an issue.
 

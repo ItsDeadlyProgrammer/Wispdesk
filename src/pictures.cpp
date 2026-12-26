@@ -49,7 +49,7 @@ std::wstring download(const Picture& picture, int width, const fs::path& target)
     const std::wstring size = std::to_wstring(width);
     const std::wstring url = L"/wikipedia/commons/thumb/" + path + L"/" + size + L"px-" + path.substr(path.rfind(L'/') + 1);
     // Wikimedia asks every program to say what it is and where its makers can be reached.
-    Internet session(WinHttpOpen(L"Wispdesk/2.0.1 (https://github.com/ItsDeadlyProgrammer/Wispdesk)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0));
+    Internet session(WinHttpOpen(L"Wispdesk/2.0.2 (https://github.com/ItsDeadlyProgrammer/Wispdesk)", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0));
     if (!session) return kOffline;
     WinHttpSetTimeouts(session.get(), 10000, 10000, 15000, 30000);
     Internet connection(WinHttpConnect(session.get(), kHost, INTERNET_DEFAULT_HTTPS_PORT, 0));

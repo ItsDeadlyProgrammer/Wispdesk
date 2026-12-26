@@ -2,6 +2,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <taskschd.h>
+#include <wrl/client.h>
 #include <algorithm>
 
 namespace {
@@ -56,6 +58,66 @@ void writeList(const wchar_t* section, const std::vector<std::wstring>& items) {
     WritePrivateProfileStringW(section, nullptr, nullptr, iniPath().c_str());
     for (size_t i = 0; i < items.size(); i++) write(section, std::to_wstring(i).c_str(), items[i]);
 }
+
+using Microsoft::WRL::ComPtr;
+
+struct Text {
+    explicit Text(const std::wstring& s) : value(SysAllocString(s.c_str())) {}
+    ~Text() { SysFreeString(value); }
+    Text(const Text&) = delete;
+    BSTR value;
+};
+
+std::wstring environment(const wchar_t* name) {
+    wchar_t value[512] = L"";
+    GetEnvironmentVariableW(name, value, 512);
+    return value;
+}
+
+// Tasks are shared by everyone on the PC, so each person's has their name in it.
+std::wstring taskName() { return std::wstring(kAppName) + L" " + environment(L"USERNAME"); }
+
+ComPtr<ITaskFolder> taskFolder() {
+    ComPtr<ITaskService> service;
+    ComPtr<ITaskFolder> folder;
+    VARIANT none{};
+    if (FAILED(CoCreateInstance(__uuidof(TaskScheduler), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&service))) || FAILED(service->Connect(none, none, none, none))) return nullptr;
+    service->GetFolder(Text(L"\\").value, &folder);
+    return folder;
+}
+
+std::wstring escaped(const std::wstring& text) {
+    std::wstring out;
+    for (wchar_t c : text) out += c == L'&' ? L"&amp;" : c == L'<' ? L"&lt;" : c == L'>' ? L"&gt;" : std::wstring(1, c);
+    return out;
+}
+
+// Windows holds back programs in the Run key after signing in. A task of the user's own starts at once and needs no administrator.
+bool createTask(const std::wstring& exe) {
+    const auto folder = taskFolder();
+    if (!folder) return false;
+    const std::wstring user = escaped(environment(L"USERDOMAIN") + L"\\" + environment(L"USERNAME"));
+    const std::wstring xml = L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+        L"<RegistrationInfo><Description>Starts Wispdesk when you sign in.</Description></RegistrationInfo>"
+        L"<Triggers><LogonTrigger><UserId>" + user + L"</UserId></LogonTrigger></Triggers>"
+        L"<Principals><Principal id=\"Author\"><UserId>" + user + L"</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"
+        // Without these, Windows would skip it on battery, end it after three days and run it at low priority.
+        L"<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
+        L"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>"
+        L"<Actions Context=\"Author\"><Exec><Command>" + escaped(exe) + L"</Command><Arguments>--background</Arguments></Exec></Actions></Task>";
+    VARIANT none{};
+    ComPtr<IRegisteredTask> task;
+    return SUCCEEDED(folder->RegisterTask(Text(taskName()).value, Text(xml).value, TASK_CREATE_OR_UPDATE, none, none, TASK_LOGON_INTERACTIVE_TOKEN, none, &task));
+}
+
+bool hasTask() {
+    const auto folder = taskFolder();
+    ComPtr<IRegisteredTask> task;
+    VARIANT_BOOL enabled = VARIANT_FALSE;
+    return folder && SUCCEEDED(folder->GetTask(Text(taskName()).value, &task)) && SUCCEEDED(task->get_Enabled(&enabled)) && enabled;
+}
+
+int startsKnown = -1;  // asking takes a moment, and the settings window asks each time it is painted
 }
 
 void Config::adoptTaskbarPins() {
@@ -164,17 +226,29 @@ void peekTaskbar() {
     SendInput(4, keys, sizeof(INPUT));
 }
 
-bool startsWithWindows() {
+bool inRunKey() {
     return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kAppName, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
 }
 
+bool startsWithWindows() {
+    if (startsKnown < 0) startsKnown = inRunKey() || hasTask();
+    return startsKnown;
+}
+
 void setStartsWithWindows(bool enabled) {
+    startsKnown = -1;
     if (!enabled) {
         RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kAppName);
+        if (const auto folder = taskFolder()) folder->DeleteTask(Text(taskName()).value, 0);
         return;
     }
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (createTask(exe)) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kAppName);
+        return;
+    }
+    // Some workplaces don't allow tasks; the Run key is slower but always there.
     std::wstring command = L"\"" + std::wstring(exe) + L"\" --background";
     RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kAppName, REG_SZ, command.c_str(), (DWORD)((command.size() + 1) * sizeof(wchar_t)));
 }

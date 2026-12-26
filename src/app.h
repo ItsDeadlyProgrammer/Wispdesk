@@ -37,6 +37,7 @@ std::vector<std::wstring> taskbarPins();
 std::wstring dockItem(const std::wstring& source);
 bool sameItem(const std::wstring& a, const std::wstring& b);
 bool startsWithWindows();
+bool inRunKey();  // how versions before 2.0.2 started
 void setStartsWithWindows(bool enabled);
 
 // Hides the Windows taskbar, or puts it back exactly as it was. Safe to call repeatedly.

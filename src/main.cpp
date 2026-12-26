@@ -18,6 +18,11 @@ constexpr UINT kTrayMessage = WM_APP + 1, kKeyMessage = WM_APP + 4;
 constexpr UINT_PTR kSecond = 1, kPointer = 2, kSoon = 3, kScreens = 4, kWake = 5;
 enum Command { kNext = 1, kSettings, kTasks, kApps, kExit, kSnapFirst = 100 };
 
+// Version 1 has a different window, and Windows may reopen it at any time after signing in. Its wallpaper would cover this one's.
+void closeVersion1() {
+    if (HWND old = FindWindowW(L"WispdeskRuntime", kAppName)) PostMessageW(old, WM_CLOSE, 0, 0);
+}
+
 class App {
 public:
     explicit App(HINSTANCE instance) : instance_(instance) {}
@@ -203,6 +208,7 @@ void App::specialKey(DWORD key) {
 
 void App::tick() {
     tickedAt_ = GetTickCount64();
+    closeVersion1();
     // What was only needed for starting up goes back to Windows.
     if (!trimmed_ && tickedAt_ - startedAt_ > 8000) trimmed_ = SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
     const auto now = screens();
@@ -388,6 +394,9 @@ int App::run() {
     apply();
     if (config_.picture.empty()) launchSelf(L"--use scene:ronin");
     else if (config_.picture.starts_with(L"scene:") && config_.followTime) launchSelf(L"--use " + config_.picture);
+#ifndef WISPDESK_TEST
+    if (inRunKey()) launchSelf(L"--startup");
+#endif
     SetTimer(window_, kSecond, 1000, nullptr);
     SetTimer(window_, kPointer, 150, nullptr);
     for (bool running = true; running;) {
@@ -478,6 +487,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (mode == L"--icons") return saveIcons(count, arguments);
     LocalFree(arguments);
     if (mode == L"--use") return report(usePicture(value));
+    if (mode == L"--startup") {
+        setStartsWithWindows(true);
+        return 0;
+    }
     if (mode == L"--next") return report(useNextPicture());
     if (mode == L"--restore") {
         setTaskbarHidden(false);
