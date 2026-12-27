@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent
 ZIG = [sys.executable, "-m", "ziglang"]
 LIBRARIES = (
     "gdiplus winhttp ole32 oleaut32 uuid propsys shlwapi shell32 user32 gdi32 "
-    "advapi32 comctl32 dwmapi uxtheme iphlpapi ws2_32 psapi version powrprof shcore wtsapi32"
+    "advapi32 comctl32 dwmapi uxtheme iphlpapi ws2_32 psapi version powrprof shcore wtsapi32 cfgmgr32"
 ).split()
 
 
