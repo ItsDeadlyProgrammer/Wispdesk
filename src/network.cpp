@@ -100,6 +100,7 @@ Bluetooth readBluetooth() {
         BLUETOOTH_FIND_RADIO_PARAMS radios{sizeof(radios)};
         HANDLE radio = nullptr;
         if (auto search = firstRadio(&radios, &radio)) {
+            state.present = true;
             state.on = true;
             CloseHandle(radio);
             closeRadio(search);
