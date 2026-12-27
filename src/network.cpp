@@ -1,6 +1,7 @@
 #include <windows.h>
 #include "network.h"
 #include <bluetoothapis.h>
+#include <cfgmgr32.h>
 #include <netlistmgr.h>
 #include <wlanapi.h>
 #include <wrl/client.h>
@@ -89,6 +90,9 @@ bool internetReachable() {
 
 Bluetooth readBluetooth() {
     Bluetooth state;
+    // Asks for hardware of the Bluetooth class, which is there even while Bluetooth is switched off. An empty list has length 1.
+    ULONG length = 0;
+    state.present = CM_Get_Device_ID_List_SizeW(&length, L"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}", CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT) == CR_SUCCESS && length > 1;
     HMODULE library = LoadLibraryW(L"bluetoothapis.dll");
     auto firstRadio = load<decltype(&BluetoothFindFirstRadio)>(library, "BluetoothFindFirstRadio");
     auto closeRadio = load<decltype(&BluetoothFindRadioClose)>(library, "BluetoothFindRadioClose");

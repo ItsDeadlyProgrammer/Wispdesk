@@ -395,6 +395,7 @@ std::wstring MenuBar::tileStatus(int tile, bool& on) const {
     }
     if (tile == kBluetooth) {
         on = bluetooth_.on;
+        if (!bluetooth_.present) return L"No adapter";
         if (!bluetooth_.on) return L"Off";
         return !bluetooth_.devices ? L"On, no device" : bluetooth_.devices == 1 && !bluetooth_.device.empty() ? bluetooth_.device : std::to_wstring(bluetooth_.devices) + L" connected";
     }
@@ -487,7 +488,7 @@ LRESULT MenuBar::handlePanel(UINT message, WPARAM w, LPARAM l, bool& handled) {
         for (int i = 0; i < kTileCount; i++) if (tileArea(i).Contains((float)x, (float)y)) {
             // The round button switches it, the text next to it opens Windows' own list.
             const bool button = x < tileArea(i).X + 42 * scale_;
-            if (button && switching_ < 0 && ((i == kWifi && wifi_.present) || i == kBluetooth)) switchTile(i);
+            if (button && switching_ < 0 && ((i == kWifi && wifi_.present) || (i == kBluetooth && bluetooth_.present))) switchTile(i);
             else clickTile(i);
             break;
         }

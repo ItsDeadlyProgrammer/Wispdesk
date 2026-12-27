@@ -11,7 +11,7 @@ Wifi readWifi(bool radio);
 bool internetReachable();
 
 struct Bluetooth {
-    bool on = false;
+    bool present = false, on = false;
     int devices = 0;
     std::wstring device;  // one of the connected devices
 };
